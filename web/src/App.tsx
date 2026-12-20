@@ -11,15 +11,19 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { CodeViewer, type CodeSelection, type FocusTarget } from './components/CodeViewer';
+import { DiagramPanel } from './components/DiagramPanel';
 import { FileGuidePanel } from './components/FileGuidePanel';
 import { FileTree } from './components/FileTree';
 import { OutlinePanel } from './components/OutlinePanel';
-import { QaDrawer } from './components/QaDrawer';
+import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
 import { ReadingPlanPanel } from './components/ReadingPlanPanel';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
 import type {
   Annotation,
+  Diagram,
+  DiagramKind,
+  DiagramNodeLink,
   FileGuide,
   FileGuideItem,
   GuideMode,
@@ -60,6 +64,10 @@ export function App() {
 
   const [plans, setPlans] = useState<ReadingPlan[]>([]);
   const [fileGuides, setFileGuides] = useState<FileGuide[]>([]);
+  const [diagrams, setDiagrams] = useState<Diagram[]>([]);
+  const [rightTab, setRightTab] = useState<RightPaneTab>('qa');
+  const [generatingDiagram, setGeneratingDiagram] = useState(false);
+  const [diagramStatus, setDiagramStatus] = useState<string | null>(null);
   const [suggestedEntries, setSuggestedEntries] = useState<string[]>([]);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [qaMessages, setQaMessages] = useState<QaMessage[]>([]);
@@ -159,6 +167,7 @@ export function App() {
       setRepoPathInput(bundle.project.rootPath);
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
+      setDiagrams(bundle.diagrams ?? []);
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
       setActiveStepId(bundle.context?.activeStepId ?? null);
@@ -253,6 +262,14 @@ export function App() {
                 : g
             )
           );
+        } else if (ev.type === 'diagram_saved') {
+          setDiagrams((prev) => {
+            const rest = prev.filter((d) => d.id !== ev.diagram.id);
+            return [ev.diagram, ...rest];
+          });
+          setRightTab('diagrams');
+        } else if (ev.type === 'diagram_deleted') {
+          setDiagrams((prev) => prev.filter((d) => d.id !== ev.diagramId));
         }
       } catch {
         // ignore malformed event
@@ -297,6 +314,7 @@ export function App() {
       setActiveProject(bundle.project);
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
+      setDiagrams(bundle.diagrams ?? []);
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
       api
@@ -655,6 +673,78 @@ export function App() {
     [activeProject]
   );
 
+  const handleCreateDepGraph = async (opts: { guideId?: string; entryFile?: string }) => {
+    if (!activeProject) return;
+    setGeneratingDiagram(true);
+    setDiagramStatus('生成 AST 依赖图...');
+    setErrorBanner(null);
+    try {
+      const res = await api.createDepGraphDiagram(activeProject.id, opts);
+      setDiagrams((prev) => [res.diagram, ...prev.filter((d) => d.id !== res.diagram.id)]);
+      setRightTab('diagrams');
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setGeneratingDiagram(false);
+      setDiagramStatus(null);
+    }
+  };
+
+  const handleGenerateAiDiagram = async (opts: {
+    topic: string;
+    kind: Exclude<DiagramKind, 'dep_graph'>;
+  }) => {
+    if (!activeProject) return;
+    setGeneratingDiagram(true);
+    setDiagramStatus('准备源码地图...');
+    setErrorBanner(null);
+    try {
+      await api.generateDiagramStream(
+        activeProject.id,
+        { topic: opts.topic, kind: opts.kind, model },
+        (ev) => {
+          if (ev.type === 'step') {
+            setDiagramStatus(
+              ev.stepType === 'ast_scan'
+                ? '扫描 AST 依赖图...'
+                : `agy 绘制中 (${ev.stepType ?? 'step'})...`
+            );
+          } else if (ev.type === 'error' && ev.message) {
+            setErrorBanner(ev.message);
+          }
+        }
+      );
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setGeneratingDiagram(false);
+      setDiagramStatus(null);
+    }
+  };
+
+  const handleDeleteDiagram = async (id: string) => {
+    try {
+      await api.deleteDiagram(id);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleJumpDiagramLink = (link: DiagramNodeLink) => {
+    void handleNavigateLocation(
+      {
+        filePath: link.filePath,
+        isExternal: false,
+        startLine: link.line ?? 1,
+        startColumn: 1,
+        endLine: link.line ?? 1,
+        endColumn: 1,
+      },
+      activeFile ?? link.filePath,
+      focusTarget?.line ?? 1
+    );
+  };
+
   const fileAnnotations = useMemo(
     () =>
       activeFile
@@ -801,6 +891,7 @@ export function App() {
                   onComputeGuide={(o) => void handleComputeGuide(o)}
                   onComputeTopicGuide={(o) => void handleComputeTopicGuide(o)}
                   onEnrichGuide={(id) => void handleEnrichGuide(id)}
+                  onCreateDiagram={(guideId) => void handleCreateDepGraph({ guideId })}
                   onSelectItem={(it, ln) => void handleSelectGuideItem(it, ln)}
                   onToggleStatus={(id, st) => void handleToggleGuideStatus(id, st)}
                 />
@@ -879,9 +970,25 @@ export function App() {
             )}
           </section>
 
-          {/* Right Pane: Selection Q&A + File Annotations */}
+          {/* Right Pane: Selection Q&A + File Annotations + Mermaid Diagrams */}
           <section className="pane pane-right">
             <QaDrawer
+              activeTab={rightTab}
+              onTabChange={setRightTab}
+              diagramCount={diagrams.length}
+              diagramSlot={
+                <DiagramPanel
+                  diagrams={diagrams}
+                  fileGuides={fileGuides}
+                  activeFile={activeFile}
+                  generating={generatingDiagram}
+                  genStatus={diagramStatus}
+                  onCreateDepGraph={(o) => void handleCreateDepGraph(o)}
+                  onGenerateAiDiagram={(o) => void handleGenerateAiDiagram(o)}
+                  onDeleteDiagram={(id) => void handleDeleteDiagram(id)}
+                  onJumpToLink={handleJumpDiagramLink}
+                />
+              }
               activeFile={activeFile}
               selection={selection}
               model={model}

@@ -335,3 +335,40 @@ export function buildTopicGuidePrompt(p: {
     .filter(Boolean)
     .join('\n');
 }
+
+export function buildDiagramPrompt(p: {
+  project: Project;
+  topic: string;
+  kind: 'sequence' | 'flowchart' | 'state' | 'class';
+  mapSummary: string;
+}): string {
+  const kindHints: Record<typeof p.kind, string> = {
+    sequence: 'sequenceDiagram（时序图：展示组件/进程间的调用与消息交互顺序）',
+    flowchart: 'flowchart TD（流程图/数据流图：展示模块间数据流动、分支与处理步骤）',
+    state: 'stateDiagram-v2（状态机图：展示对象/请求的状态迁移与触发条件）',
+    class: 'classDiagram（类图：展示核心类继承、组合与关键方法）',
+  };
+
+  return [
+    `你是源码架构可视化助手，正在为项目 ${p.project.name}（根目录 ${p.project.rootPath}）绘制 Mermaid 图表。`,
+    '',
+    `图表主题: ${p.topic}`,
+    `目标图表类型: ${kindHints[p.kind]}`,
+    '',
+    '仓库 AST 候选模块与符号地图（仅供参考，请用 view_file / grep_search 核实真实调用与状态逻辑）:',
+    p.mapSummary,
+    '',
+    '任务要求:',
+    '1. 严格只读源码仓库，绝不修改任何源文件。',
+    '2. 先查阅相关源码，确保每个参与者/节点、方法名、文件路径和行号均来自真实代码，禁止编造。',
+    '3. 生成清晰、合法的 Mermaid 代码（节点文本含括号/冒号等特殊字符时务必用双引号包裹，如 A["EngineCore.step()"]；避免 HTML 标签；不要带 ```mermaid 外壳）。',
+    `4. 调用 codereader MCP 的 save_diagram 工具保存结果：`,
+    `   - projectId: "${p.project.id}"`,
+    `   - title: "<简短图表标题>"`,
+    `   - kind: "${p.kind}"`,
+    `   - mermaidCode: "<纯 Mermaid 源码>"`,
+    `   - description: "<1-2 句说明图表的核心链路>"`,
+    `   - nodeLinks: 对象映射，键为 Mermaid 中的节点 ID 或 participant 名称，值为 { filePath, line, label }，所有 filePath 与 line 必须真实存在。`,
+    '5. 完成后简短回复图表已保存。',
+  ].join('\n');
+}

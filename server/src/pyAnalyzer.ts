@@ -515,3 +515,97 @@ export function hydrateFileMetadata(
     importsSample: node.imports.slice(0, 6),
   };
 }
+
+function sanitizeMermaidLabel(text: string): string {
+  return text.replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim();
+}
+
+export function buildDeterministicDepDiagram(
+  graph: PyDepGraph | null,
+  items: Array<{
+    filePath: string;
+    layer: number;
+    symbols?: PySymbol[];
+  }>,
+  maxNodes = 16
+): {
+  mermaidCode: string;
+  nodeLinks: Record<string, { filePath: string; line?: number; label?: string }>;
+  edgeCount: number;
+} {
+  const subset = items.slice(0, maxNodes);
+  const idByFile = new Map<string, string>();
+  const nodeLinks: Record<string, { filePath: string; line?: number; label?: string }> = {};
+
+  subset.forEach((it, idx) => {
+    const id = `N${idx + 1}`;
+    idByFile.set(it.filePath, id);
+    const shortName = it.filePath.split('/').slice(-2).join('/');
+    const firstSym = it.symbols?.[0];
+    nodeLinks[id] = {
+      filePath: it.filePath,
+      line: firstSym?.line ?? 1,
+      label: firstSym ? `${shortName} (${firstSym.name})` : shortName,
+    };
+  });
+
+  // Group nodes by layer
+  const byLayer = new Map<number, typeof subset>();
+  for (const it of subset) {
+    const list = byLayer.get(it.layer) ?? [];
+    list.push(it);
+    byLayer.set(it.layer, list);
+  }
+
+  const lines: string[] = ['flowchart TD'];
+  const sortedLayers = [...byLayer.keys()].sort((a, b) => a - b);
+
+  for (const layer of sortedLayers) {
+    lines.push(`  subgraph L${layer}["Layer ${layer}"]`);
+    for (const it of byLayer.get(layer)!) {
+      const id = idByFile.get(it.filePath)!;
+      const base = it.filePath.split('/').pop() ?? it.filePath;
+      const dirHint = it.filePath.split('/').slice(-2, -1)[0] ?? '';
+      const sym = it.symbols?.[0]?.name;
+      const label = sanitizeMermaidLabel(
+        sym ? `${dirHint ? `${dirHint}/` : ''}${base} (${sym})` : `${dirHint ? `${dirHint}/` : ''}${base}`
+      );
+      lines.push(`    ${id}["${label}"]`);
+    }
+    lines.push('  end');
+  }
+
+  let edgeCount = 0;
+  const seenEdges = new Set<string>();
+  if (graph) {
+    for (const it of subset) {
+      const srcId = idByFile.get(it.filePath)!;
+      const imps = graph.files[it.filePath]?.imports ?? [];
+      for (const tgt of imps) {
+        const tgtId = idByFile.get(tgt);
+        if (tgtId && tgtId !== srcId) {
+          const key = `${srcId}->${tgtId}`;
+          if (!seenEdges.has(key)) {
+            seenEdges.add(key);
+            lines.push(`  ${srcId} --> ${tgtId}`);
+            edgeCount++;
+          }
+        }
+      }
+    }
+  }
+
+  // If no direct import edges exist (e.g. cross-process topic guide), show dashed reading sequence links
+  if (edgeCount === 0 && subset.length > 1) {
+    for (let i = 0; i < subset.length - 1; i++) {
+      lines.push(`  N${i + 1} -.-> N${i + 2}`);
+      edgeCount++;
+    }
+  }
+
+  return {
+    mermaidCode: lines.join('\n'),
+    nodeLinks,
+    edgeCount,
+  };
+}

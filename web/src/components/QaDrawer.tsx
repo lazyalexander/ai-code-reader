@@ -1,10 +1,16 @@
 import { BookmarkPlus, Loader2, Send, Square, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import Markdown from 'react-markdown';
 import type { Annotation, QaMessage } from '../types';
 import type { CodeSelection } from './CodeViewer';
 
+export type RightPaneTab = 'qa' | 'notes' | 'diagrams';
+
 interface QaDrawerProps {
+  activeTab: RightPaneTab;
+  onTabChange: (tab: RightPaneTab) => void;
+  diagramCount: number;
+  diagramSlot: ReactNode;
   activeFile: string | null;
   selection: CodeSelection | null;
   model: string;
@@ -30,6 +36,10 @@ const MODELS = [
 ];
 
 export function QaDrawer({
+  activeTab,
+  onTabChange,
+  diagramCount,
+  diagramSlot,
   activeFile,
   selection,
   model,
@@ -45,7 +55,6 @@ export function QaDrawer({
   onJumpToLine,
   onDeleteAnnotation,
 }: QaDrawerProps) {
-  const [tab, setTab] = useState<'qa' | 'notes'>('qa');
   const [question, setQuestion] = useState('');
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -61,21 +70,30 @@ export function QaDrawer({
       <div className="pane-tabs">
         <button
           type="button"
-          className={`tab-btn ${tab === 'qa' ? 'active' : ''}`}
-          onClick={() => setTab('qa')}
+          className={`tab-btn ${activeTab === 'qa' ? 'active' : ''}`}
+          onClick={() => onTabChange('qa')}
         >
-          边读边问 ({qaMessages.length})
+          问答 ({qaMessages.length})
         </button>
         <button
           type="button"
-          className={`tab-btn ${tab === 'notes' ? 'active' : ''}`}
-          onClick={() => setTab('notes')}
+          className={`tab-btn ${activeTab === 'notes' ? 'active' : ''}`}
+          onClick={() => onTabChange('notes')}
         >
-          本文件注释 ({fileAnnotations.length})
+          注释 ({fileAnnotations.length})
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'diagrams' ? 'active' : ''}`}
+          onClick={() => onTabChange('diagrams')}
+        >
+          图表 ({diagramCount})
         </button>
       </div>
 
-      {tab === 'qa' ? (
+      {activeTab === 'diagrams' ? (
+        <div style={{ flex: 1, minHeight: 0 }}>{diagramSlot}</div>
+      ) : activeTab === 'qa' ? (
         <>
           <div className="qa-scroll">
             {(asking || streamingText) && (

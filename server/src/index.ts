@@ -2,13 +2,20 @@ import { createHash } from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import { z } from 'zod';
-import { buildExplainPrompt, buildGuideEnrichPrompt, buildTopicGuidePrompt, runAgyStream } from './agyRunner.js';
+import {
+  buildDiagramPrompt,
+  buildExplainPrompt,
+  buildGuideEnrichPrompt,
+  buildTopicGuidePrompt,
+  runAgyStream,
+} from './agyRunner.js';
 import { ReaderDatabase, hashSnippet } from './db.js';
 import { eventBus } from './events.js';
 import { describeContext, listTree, readFileSlice, searchRepo, validateRange } from './fsReader.js';
 import { LspManager } from './lspManager.js';
 import { McpHttpRouter } from './mcpServer.js';
 import {
+  buildDeterministicDepDiagram,
   buildTopicMapSummary,
   computeFileReadingOrder,
   extractPyDepGraph,
@@ -85,6 +92,7 @@ app.post('/api/projects', (req, res) => {
       context: db.getReaderContext(project.id),
       plans: db.listReadingPlans(project.id),
       fileGuides: db.listFileGuides(project.id),
+      diagrams: db.listDiagrams(project.id),
       annotations: db.listAnnotations(project.id),
       qaMessages: db.listQaMessages(project.id),
     });
@@ -104,6 +112,7 @@ app.get('/api/projects/:id', (req, res) => {
     context: db.getReaderContext(project.id),
     plans: db.listReadingPlans(project.id),
     fileGuides: db.listFileGuides(project.id),
+    diagrams: db.listDiagrams(project.id),
     annotations: db.listAnnotations(project.id),
     qaMessages: db.listQaMessages(project.id),
   });
@@ -926,6 +935,189 @@ app.get('/api/projects/:id/lsp/outline', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }
+});
+
+// --- Diagrams (Deterministic Dep Graph + AI Semantic Mermaid) ---
+app.get('/api/projects/:id/diagrams', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ diagrams: db.listDiagrams(project.id) });
+});
+
+app.post('/api/projects/:id/diagrams/dep-graph', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    guideId: z.string().optional(),
+    entryFile: z.string().optional(),
+    scopePrefix: z.string().optional(),
+    maxNodes: z.number().int().min(3).max(24).default(15),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    let graph: PyDepGraph | null = null;
+    const cached = db.getDepGraphCache(project.id);
+    if (cached) {
+      graph = JSON.parse(cached.graphJson) as PyDepGraph;
+    } else {
+      graph = await extractPyDepGraph(project.rootPath, false);
+      db.putDepGraphCache(project.id, JSON.stringify(graph));
+    }
+
+    let items: Array<{ filePath: string; layer: number; symbols?: Array<{ name: string; kind: 'class' | 'def'; line: number }> }>;
+    let title: string;
+    let description: string;
+
+    if (parsed.data.guideId) {
+      const guide = db.getFileGuide(parsed.data.guideId);
+      if (!guide) {
+        res.status(404).json({ error: 'FileGuide not found' });
+        return;
+      }
+      items = guide.items.map((it) => ({
+        filePath: it.filePath,
+        layer: it.layer,
+        symbols: it.symbols,
+      }));
+      title = `依赖图 · ${guide.title}`;
+      description = `基于「${guide.title}」的真实 Python import 依赖关系生成（前 ${Math.min(items.length, parsed.data.maxNodes)} 个核心模块）。`;
+    } else {
+      const computed = computeFileReadingOrder(graph, {
+        mode: 'top_down',
+        entryFile: parsed.data.entryFile,
+        scopePrefix: parsed.data.scopePrefix,
+        limit: parsed.data.maxNodes,
+      });
+      items = computed.items;
+      const scopeLabel = parsed.data.entryFile?.trim() || parsed.data.scopePrefix?.trim() || project.name;
+      title = `依赖图 · ${scopeLabel}`;
+      description = `基于 ${scopeLabel} 的静态 AST import 依赖关系生成。`;
+    }
+
+    const built = buildDeterministicDepDiagram(graph, items, parsed.data.maxNodes);
+    const diagram = db.saveDiagram({
+      projectId: project.id,
+      title,
+      kind: 'dep_graph',
+      sourceType: 'deterministic',
+      mermaidCode: built.mermaidCode,
+      nodeLinks: built.nodeLinks,
+      description,
+    });
+
+    eventBus.emit({ type: 'diagram_saved', projectId: project.id, diagram });
+    res.json({ diagram });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    topic: z.string().min(1),
+    kind: z.enum(['sequence', 'flowchart', 'state', 'class']).default('sequence'),
+    scopePrefix: z.string().optional(),
+    model: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  const { topic, kind, scopePrefix } = parsed.data;
+  const model = parsed.data.model || 'gemini-4-hydrogen-medium';
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const sendSse = (payload: unknown) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  let closed = false;
+  let cancelRunner: (() => void) | null = null;
+  res.on('close', () => {
+    closed = true;
+    if (!res.writableEnded) cancelRunner?.();
+  });
+
+  try {
+    let graph: PyDepGraph;
+    const cached = db.getDepGraphCache(project.id);
+    if (cached) {
+      graph = JSON.parse(cached.graphJson) as PyDepGraph;
+    } else {
+      sendSse({ type: 'step', stepType: 'ast_scan', state: 'ACTIVE' });
+      graph = await extractPyDepGraph(project.rootPath, false);
+      db.putDepGraphCache(project.id, JSON.stringify(graph));
+    }
+    if (closed) return;
+
+    const { summaryText } = buildTopicMapSummary(graph, topic, scopePrefix);
+    const rawPrompt = buildDiagramPrompt({
+      project,
+      topic,
+      kind,
+      mapSummary: summaryText,
+    });
+
+    const runner = runAgyStream(
+      db,
+      {
+        project,
+        context: null,
+        action: 'plan',
+        prompt: `diagram(${kind}): ${topic}`,
+        rawPrompt,
+        isolated: true,
+        model,
+      },
+      (ev) => sendSse(ev)
+    );
+    cancelRunner = runner.cancel;
+
+    await runner.done;
+  } catch (err) {
+    sendSse({ type: 'error', message: (err as Error).message });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.delete('/api/diagrams/:id', (req, res) => {
+  const result = db.deleteDiagram(req.params.id);
+  if (!result.deleted) {
+    res.status(404).json({ error: 'Diagram not found' });
+    return;
+  }
+  if (result.projectId) {
+    eventBus.emit({
+      type: 'diagram_deleted',
+      projectId: result.projectId,
+      diagramId: req.params.id,
+    });
+  }
+  res.json({ deleted: true });
 });
 
 // --- Streamable HTTP MCP Endpoint ---

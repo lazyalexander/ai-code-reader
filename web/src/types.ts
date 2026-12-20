@@ -150,11 +150,35 @@ export interface FileGuide {
   items: FileGuideItem[];
 }
 
+export type DiagramKind = 'dep_graph' | 'sequence' | 'flowchart' | 'state' | 'class';
+
+export type DiagramSource = 'deterministic' | 'ai_generated';
+
+export interface DiagramNodeLink {
+  filePath: string;
+  line?: number;
+  label?: string;
+}
+
+export interface Diagram {
+  id: string;
+  projectId: string;
+  title: string;
+  kind: DiagramKind;
+  sourceType: DiagramSource;
+  mermaidCode: string;
+  nodeLinks: Record<string, DiagramNodeLink>;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ProjectBundle {
   project: Project;
   context: ReaderContext | null;
   plans: ReadingPlan[];
   fileGuides: FileGuide[];
+  diagrams: Diagram[];
   annotations: Annotation[];
   qaMessages: QaMessage[];
 }
@@ -178,4 +202,6 @@ export type ServerLiveEvent =
   | { type: 'annotation_deleted'; projectId: string; annotationId: string }
   | { type: 'qa_added'; projectId: string; qa: QaMessage }
   | { type: 'guide_saved'; projectId: string; guide: FileGuide }
-  | { type: 'guide_item_updated'; projectId: string; item: FileGuideItem };
+  | { type: 'guide_item_updated'; projectId: string; item: FileGuideItem }
+  | { type: 'diagram_saved'; projectId: string; diagram: Diagram }
+  | { type: 'diagram_deleted'; projectId: string; diagramId: string };

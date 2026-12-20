@@ -1,6 +1,8 @@
 import type {
   AgyStreamEvent,
   Annotation,
+  Diagram,
+  DiagramKind,
   FileGuide,
   FileGuideItem,
   GuideMode,
@@ -309,5 +311,39 @@ export const api = {
   lspOutline(projectId: string, filePath: string): Promise<{ symbols: LspSymbolNode[] }> {
     const params = new URLSearchParams({ path: filePath });
     return requestJson(`/api/projects/${projectId}/lsp/outline?${params.toString()}`);
+  },
+
+  createDepGraphDiagram(
+    projectId: string,
+    body: { guideId?: string; entryFile?: string; scopePrefix?: string; maxNodes?: number }
+  ): Promise<{ diagram: Diagram }> {
+    return requestJson(`/api/projects/${projectId}/diagrams/dep-graph`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  generateDiagramStream(
+    projectId: string,
+    body: {
+      topic: string;
+      kind: Exclude<DiagramKind, 'dep_graph'>;
+      scopePrefix?: string;
+      model?: string;
+    },
+    onEvent: (ev: AgyStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return readSsePost<AgyStreamEvent>(
+      `/api/projects/${projectId}/diagrams/generate`,
+      body,
+      onEvent,
+      signal
+    );
+  },
+
+  deleteDiagram(id: string): Promise<{ deleted: boolean }> {
+    return requestJson(`/api/diagrams/${id}`, { method: 'DELETE' });
   },
 };

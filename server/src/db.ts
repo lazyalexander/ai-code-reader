@@ -6,6 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   Annotation,
   AnnotationSource,
+  Diagram,
+  DiagramKind,
+  DiagramNodeLink,
+  DiagramSource,
   FileGuide,
   FileGuideItem,
   GuideMode,
@@ -165,6 +169,19 @@ export class ReaderDatabase {
         answer_md TEXT NOT NULL,
         promoted_annotation_id TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS diagrams (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        mermaid_code TEXT NOT NULL,
+        node_links_json TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
   }
@@ -789,6 +806,80 @@ export class ReaderDatabase {
     return this.getFileGuide(guideId);
   }
 
+  // --- Diagrams ---
+
+  listDiagrams(projectId: string): Diagram[] {
+    const rows = this.db
+      .prepare('SELECT * FROM diagrams WHERE project_id = ? ORDER BY updated_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapDiagram);
+  }
+
+  getDiagram(id: string): Diagram | null {
+    const row = this.db
+      .prepare('SELECT * FROM diagrams WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapDiagram(row) : null;
+  }
+
+  saveDiagram(input: {
+    id?: string;
+    projectId: string;
+    title: string;
+    kind: DiagramKind;
+    sourceType: DiagramSource;
+    mermaidCode: string;
+    nodeLinks: Record<string, DiagramNodeLink>;
+    description?: string;
+  }): Diagram {
+    const now = nowIso();
+    const existing = input.id
+      ? this.getDiagram(input.id)
+      : (this.db
+          .prepare('SELECT * FROM diagrams WHERE project_id = ? AND title = ?')
+          .get(input.projectId, input.title) as Record<string, unknown> | undefined);
+
+    const id = input.id || (existing ? String((existing as Record<string, unknown>).id) : randomUUID());
+    const linksJson = JSON.stringify(input.nodeLinks ?? {});
+    const desc = input.description ?? '';
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE diagrams
+           SET title = ?, kind = ?, source_type = ?, mermaid_code = ?, node_links_json = ?, description = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(input.title, input.kind, input.sourceType, input.mermaidCode, linksJson, desc, now, id);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO diagrams (id, project_id, title, kind, source_type, mermaid_code, node_links_json, description, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.projectId,
+          input.title,
+          input.kind,
+          input.sourceType,
+          input.mermaidCode,
+          linksJson,
+          desc,
+          now,
+          now
+        );
+    }
+    return this.getDiagram(id)!;
+  }
+
+  deleteDiagram(id: string): { deleted: boolean; projectId?: string } {
+    const existing = this.getDiagram(id);
+    if (!existing) return { deleted: false };
+    this.db.prepare('DELETE FROM diagrams WHERE id = ?').run(id);
+    return { deleted: true, projectId: existing.projectId };
+  }
+
   // --- Explain Cache ---
 
   getExplainCache(key: string): string | null {
@@ -949,6 +1040,21 @@ function mapGuideItem(row: Record<string, unknown>): FileGuideItem {
     reason: String(row.reason),
     aiReason: row.ai_reason ? String(row.ai_reason) : null,
     status: String(row.status) as StepStatus,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapDiagram(row: Record<string, unknown>): Diagram {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    title: String(row.title),
+    kind: String(row.kind) as DiagramKind,
+    sourceType: String(row.source_type) as DiagramSource,
+    mermaidCode: String(row.mermaid_code),
+    nodeLinks: JSON.parse(String(row.node_links_json)) as Record<string, DiagramNodeLink>,
+    description: String(row.description ?? ''),
+    createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
 }

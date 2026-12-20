@@ -31,6 +31,7 @@ interface FileGuidePanelProps {
     scopePrefix?: string;
   }) => void;
   onEnrichGuide: (guideId: string) => void;
+  onCreateDiagram?: (guideId: string) => void;
   onSelectItem: (item: FileGuideItem, line?: number) => void;
   onToggleStatus: (itemId: string, nextStatus: StepStatus) => void;
 }
@@ -66,6 +67,7 @@ export function FileGuidePanel({
   onComputeGuide,
   onComputeTopicGuide,
   onEnrichGuide,
+  onCreateDiagram,
   onSelectItem,
   onToggleStatus,
 }: FileGuidePanelProps) {
@@ -251,16 +253,29 @@ export function FileGuidePanel({
           </select>
 
           {activeGuide && (
-            <button
-              type="button"
-              className="btn"
-              style={{ justifyContent: 'center', fontSize: 12 }}
-              disabled={enriching}
-              onClick={() => onEnrichGuide(activeGuide.id)}
-            >
-              {enriching ? <Loader2 size={13} /> : <Sparkles size={13} />}
-              {enriching ? 'agy 正在补充导读说明...' : '让 agy 补充每个文件的导读说明'}
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }}
+                disabled={enriching}
+                onClick={() => onEnrichGuide(activeGuide.id)}
+              >
+                {enriching ? <Loader2 size={13} /> : <Sparkles size={13} />}
+                {enriching ? '补导读中...' : '补充导读'}
+              </button>
+              {onCreateDiagram && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 11.5 }}
+                  title="把当前文件路线生成可点击 Mermaid 依赖图"
+                  onClick={() => onCreateDiagram(activeGuide.id)}
+                >
+                  生成依赖图
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

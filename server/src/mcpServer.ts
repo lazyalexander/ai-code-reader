@@ -424,6 +424,79 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
     }
   );
 
+  server.registerTool(
+    'save_diagram',
+    {
+      description:
+        'Save a Mermaid architecture/sequence/state/flowchart diagram with validated source file links into AI Code Reader.',
+      inputSchema: {
+        projectId: z.string().optional(),
+        rootPath: z.string().optional(),
+        title: z.string().describe('Short descriptive title of the diagram'),
+        kind: z.enum(['dep_graph', 'sequence', 'flowchart', 'state', 'class']).default('sequence'),
+        mermaidCode: z
+          .string()
+          .min(10)
+          .describe('Pure Mermaid diagram code without markdown ``` fences'),
+        description: z.string().optional().describe('Short 1-2 sentence explanation of what the diagram shows'),
+        nodeLinks: z
+          .record(
+            z.object({
+              filePath: z.string().describe('Exact relative file path in repository'),
+              line: z.number().int().positive().optional(),
+              label: z.string().optional().describe('Human-readable label for quick jump'),
+            })
+          )
+          .default({})
+          .describe('Map of Mermaid node ID or participant name -> real source file and line'),
+      },
+    },
+    async ({ projectId, rootPath, title, kind, mermaidCode, description, nodeLinks }) => {
+      const project = resolveProject(projectId, rootPath);
+      if (!project) return errorText('No matching project found.');
+
+      const cleanedCode = mermaidCode
+        .trim()
+        .replace(/^```(?:mermaid)?\s*/i, '')
+        .replace(/\s*```$/, '')
+        .trim();
+
+      const problems: string[] = [];
+      const validatedLinks: Record<string, { filePath: string; line?: number; label?: string }> = {};
+      for (const [nodeKey, link] of Object.entries(nodeLinks ?? {})) {
+        const check = validateRange(project.rootPath, link.filePath, link.line);
+        if (!check.ok) {
+          problems.push(`nodeLinks["${nodeKey}"]: ${check.error}`);
+        } else {
+          validatedLinks[nodeKey] = {
+            filePath: check.path,
+            line: link.line,
+            label: link.label,
+          };
+        }
+      }
+
+      if (problems.length > 0) {
+        return errorText(
+          `图表未保存：以下 nodeLinks 路径/行号校验失败，请先核实真实路径和行号后重调 save_diagram：\n${problems.join('\n')}`
+        );
+      }
+
+      const diagram = db.saveDiagram({
+        projectId: project.id,
+        title,
+        kind,
+        sourceType: 'ai_generated',
+        mermaidCode: cleanedCode,
+        nodeLinks: validatedLinks,
+        description: description ?? '',
+      });
+
+      eventBus.emit({ type: 'diagram_saved', projectId: project.id, diagram });
+      return jsonText({ ok: true, diagramId: diagram.id, linkCount: Object.keys(validatedLinks).length });
+    }
+  );
+
   return server;
 }
 
