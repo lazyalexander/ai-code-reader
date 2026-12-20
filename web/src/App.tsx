@@ -2,6 +2,7 @@ import {
   BookOpen,
   Compass,
   FolderGit2,
+  GitCommitHorizontal,
   ListOrdered,
   ListTree,
   Search as SearchIcon,
@@ -26,6 +27,7 @@ import type {
   DiagramNodeLink,
   FileGuide,
   FileGuideItem,
+  GitHeadInfo,
   GuideMode,
   LspLocation,
   LspSymbolNode,
@@ -33,8 +35,10 @@ import type {
   Project,
   QaMessage,
   ReadingPlan,
+  ReadingTrailEntry,
   ServerLiveEvent,
   StepStatus,
+  TrailSource,
 } from './types';
 
 const DEFAULT_REPO_HINT = '';
@@ -53,8 +57,10 @@ export function App() {
 
   const [outlineSymbols, setOutlineSymbols] = useState<LspSymbolNode[]>([]);
   const [outlineLoading, setOutlineLoading] = useState(false);
-  const [navHistory, setNavHistory] = useState<Array<{ filePath: string; line: number; column: number }>>([]);
-  const [navIndex, setNavIndex] = useState(-1);
+  const [navState, setNavState] = useState<{
+    stack: Array<{ filePath: string; line: number; column: number }>;
+    index: number;
+  }>({ stack: [], index: -1 });
   const [refsState, setRefsState] = useState<{
     open: boolean;
     title: string;
@@ -65,6 +71,9 @@ export function App() {
   const [plans, setPlans] = useState<ReadingPlan[]>([]);
   const [fileGuides, setFileGuides] = useState<FileGuide[]>([]);
   const [diagrams, setDiagrams] = useState<Diagram[]>([]);
+  const [gitInfo, setGitInfo] = useState<GitHeadInfo | null>(null);
+  const [commitChanged, setCommitChanged] = useState(false);
+  const [trail, setTrail] = useState<ReadingTrailEntry[]>([]);
   const [rightTab, setRightTab] = useState<RightPaneTab>('qa');
   const [generatingDiagram, setGeneratingDiagram] = useState(false);
   const [diagramStatus, setDiagramStatus] = useState<string | null>(null);
@@ -76,6 +85,7 @@ export function App() {
   const [model, setModel] = useState('gemini-4-hydrogen-medium');
   const [liveConnected, setLiveConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
 
   const [computingGuide, setComputingGuide] = useState(false);
   const [computingTopicGuide, setComputingTopicGuide] = useState(false);
@@ -94,18 +104,36 @@ export function App() {
     setFocusTarget({ line, column, seq: focusSeqRef.current });
   }, []);
 
+  const recordTrail = useCallback(
+    async (projectId: string, filePath: string, line: number, source: TrailSource) => {
+      try {
+        const res = await api.addTrailEntry(projectId, { filePath, line, source });
+        setTrail((prev) => [res.entry, ...prev.filter((e) => e.id !== res.entry.id)].slice(0, 60));
+      } catch {
+        // non-blocking trail recording
+      }
+    },
+    []
+  );
+
   const loadFile = useCallback(
     async (
       projectId: string,
       filePath: string,
       line?: number,
       column?: number,
-      recordHistory = true
+      recordHistory = true,
+      trailSource: TrailSource = 'file_tree'
     ) => {
       try {
         const res = await api.getFile(projectId, filePath);
         setActiveFile(filePath);
         setFileContent(res.file.content);
+        // Merge re-anchored annotations (with anchorStatus) back into state
+        setAnnotations((prev) => {
+          const others = prev.filter((a) => a.filePath !== filePath);
+          return [...others, ...res.annotations];
+        });
         if (line !== undefined) {
           triggerFocus(line, column ?? 1);
         } else {
@@ -115,16 +143,16 @@ export function App() {
 
         if (recordHistory) {
           const entry = { filePath, line: line ?? 1, column: column ?? 1 };
-          setNavHistory((prev) => {
-            const sliced = prev.slice(0, navIndex + 1);
+          setNavState((prev) => {
+            const sliced = prev.stack.slice(0, prev.index + 1);
             const last = sliced[sliced.length - 1];
             if (last && last.filePath === entry.filePath && last.line === entry.line) {
-              return sliced;
+              return prev;
             }
-            const next = [...sliced, entry].slice(-50);
-            setNavIndex(next.length - 1);
-            return next;
+            const nextStack = [...sliced, entry].slice(-50);
+            return { stack: nextStack, index: nextStack.length - 1 };
           });
+          void recordTrail(projectId, filePath, line ?? 1, trailSource);
         }
 
         await api.updateContext(projectId, { activeFile: filePath }).catch(() => {});
@@ -132,7 +160,7 @@ export function App() {
         setErrorBanner((err as Error).message);
       }
     },
-    [navIndex, triggerFocus]
+    [triggerFocus, recordTrail]
   );
 
   // Auto-load Pyright outline whenever active Python file changes
@@ -168,6 +196,9 @@ export function App() {
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
       setDiagrams(bundle.diagrams ?? []);
+      setGitInfo(bundle.gitInfo ?? null);
+      setCommitChanged(!!bundle.commitChanged);
+      setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
       setActiveStepId(bundle.context?.activeStepId ?? null);
@@ -315,6 +346,9 @@ export function App() {
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
       setDiagrams(bundle.diagrams ?? []);
+      setGitInfo(bundle.gitInfo ?? null);
+      setCommitChanged(!!bundle.commitChanged);
+      setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
       api
@@ -594,12 +628,11 @@ export function App() {
     async (loc: LspLocation, fromFile: string, fromLine: number) => {
       if (!activeProject) return;
       if (loc.isExternal) {
-        setErrorBanner(`外部库位置: ${loc.filePath}:${loc.startLine}`);
+        setNoticeBanner(`外部库位置: ${loc.filePath}:${loc.startLine}`);
         return;
       }
-      // Record origin position first if jumping from a different line/file
-      setNavHistory((prev) => {
-        const sliced = prev.slice(0, navIndex + 1);
+      setNavState((prev) => {
+        const sliced = prev.stack.slice(0, prev.index + 1);
         const last = sliced[sliced.length - 1];
         const withOrigin =
           last && last.filePath === fromFile && last.line === fromLine
@@ -610,9 +643,8 @@ export function App() {
           line: loc.startLine,
           column: loc.startColumn,
         };
-        const next = [...withOrigin, targetEntry].slice(-50);
-        setNavIndex(next.length - 1);
-        return next;
+        const nextStack = [...withOrigin, targetEntry].slice(-50);
+        return { stack: nextStack, index: nextStack.length - 1 };
       });
 
       if (loc.filePath === activeFile) {
@@ -621,32 +653,32 @@ export function App() {
         await loadFile(activeProject.id, loc.filePath, loc.startLine, loc.startColumn, false);
       }
     },
-    [activeProject, activeFile, navIndex, loadFile, triggerFocus]
+    [activeProject, activeFile, loadFile, triggerFocus]
   );
 
   const handleGoBack = useCallback(async () => {
-    if (!activeProject || navIndex <= 0) return;
-    const prevIdx = navIndex - 1;
-    const entry = navHistory[prevIdx];
-    setNavIndex(prevIdx);
+    if (!activeProject || navState.index <= 0) return;
+    const prevIdx = navState.index - 1;
+    const entry = navState.stack[prevIdx];
+    setNavState((prev) => ({ ...prev, index: prevIdx }));
     if (entry.filePath === activeFile) {
       triggerFocus(entry.line, entry.column);
     } else {
       await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
     }
-  }, [activeProject, activeFile, navHistory, navIndex, loadFile, triggerFocus]);
+  }, [activeProject, activeFile, navState, loadFile, triggerFocus]);
 
   const handleGoForward = useCallback(async () => {
-    if (!activeProject || navIndex >= navHistory.length - 1) return;
-    const nextIdx = navIndex + 1;
-    const entry = navHistory[nextIdx];
-    setNavIndex(nextIdx);
+    if (!activeProject || navState.index >= navState.stack.length - 1) return;
+    const nextIdx = navState.index + 1;
+    const entry = navState.stack[nextIdx];
+    setNavState((prev) => ({ ...prev, index: nextIdx }));
     if (entry.filePath === activeFile) {
       triggerFocus(entry.line, entry.column);
     } else {
       await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
     }
-  }, [activeProject, activeFile, navHistory, navIndex, loadFile, triggerFocus]);
+  }, [activeProject, activeFile, navState, loadFile, triggerFocus]);
 
   const handleFindReferences = useCallback(
     async (filePath: string, line: number, column: number, symbolLabel: string) => {
@@ -745,6 +777,42 @@ export function App() {
     );
   };
 
+  const handlePinCommit = async () => {
+    if (!activeProject) return;
+    try {
+      const res = await api.pinCommit(activeProject.id);
+      setActiveProject(res.project);
+      setGitInfo(res.gitInfo);
+      setCommitChanged(res.commitChanged);
+      const { exact, relocated, stale } = res.reanchorSummary;
+      setErrorBanner(null);
+      setNoticeBanner(
+        `已校准至 ${res.gitInfo.commit ?? 'HEAD'}：精确 ${exact} / 自动重定位 ${relocated} / 需核对 ${stale}`
+      );
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleClearTrail = async () => {
+    if (!activeProject) return;
+    try {
+      await api.clearTrail(activeProject.id);
+      setTrail([]);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleJumpTrail = (entry: ReadingTrailEntry) => {
+    if (!activeProject) return;
+    if (entry.filePath === activeFile) {
+      triggerFocus(entry.line);
+    } else {
+      void loadFile(activeProject.id, entry.filePath, entry.line, 1, false);
+    }
+  };
+
   const fileAnnotations = useMemo(
     () =>
       activeFile
@@ -794,6 +862,44 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          {gitInfo?.commit && (
+            <button
+              type="button"
+              className="btn"
+              style={{
+                fontSize: 11.5,
+                padding: '3px 8px',
+                borderColor: commitChanged ? 'var(--amber)' : undefined,
+                color: commitChanged ? 'var(--amber)' : 'var(--text-muted)',
+              }}
+              onClick={() => void handlePinCommit()}
+              title={
+                commitChanged
+                  ? `项目基线 commit (${activeProject?.pinnedCommit}) 与当前 HEAD (${gitInfo.commit}) 不一致，点击同步并重定位所有注释`
+                  : `当前基线 ${gitInfo.branch ?? ''}@${gitInfo.commit}，点击可批量校准所有注释行号`
+              }
+            >
+              <GitCommitHorizontal size={13} />
+              {gitInfo.branch ? `${gitInfo.branch}@` : ''}
+              {gitInfo.commit}
+              {commitChanged ? ' (点击校准注释)' : ''}
+            </button>
+          )}
+          {noticeBanner && !errorBanner && (
+            <span
+              style={{
+                color: 'var(--green)',
+                fontSize: 12,
+                maxWidth: 320,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={noticeBanner}
+            >
+              {noticeBanner}
+            </span>
+          )}
           {errorBanner && (
             <span
               style={{
@@ -926,17 +1032,23 @@ export function App() {
                 annotations={fileAnnotations}
                 focusTarget={focusTarget}
                 annotating={annotating}
-                canGoBack={navIndex > 0}
-                canGoForward={navIndex < navHistory.length - 1}
+                canGoBack={navState.index > 0}
+                canGoForward={navState.index < navState.stack.length - 1}
+                trail={trail}
                 onGoBack={() => void handleGoBack()}
                 onGoForward={() => void handleGoForward()}
-                onNavigateLocation={(loc, fromF, fromL) =>
-                  void handleNavigateLocation(loc, fromF, fromL)
-                }
+                onJumpTrail={handleJumpTrail}
+                onClearTrail={() => void handleClearTrail()}
+                onNavigateLocation={(loc, fromF, fromL) => {
+                  if (activeProject && !loc.isExternal) {
+                    void recordTrail(activeProject.id, loc.filePath, loc.startLine, 'definition');
+                  }
+                  void handleNavigateLocation(loc, fromF, fromL);
+                }}
                 onFindReferences={(fp, ln, col, sym) =>
                   void handleFindReferences(fp, ln, col, sym)
                 }
-                onNotify={(msg) => setErrorBanner(msg)}
+                onNotify={(msg) => setNoticeBanner(msg)}
                 onSelectionChange={handleSelectionChange}
                 onAnnotateSelection={(sel) => void handleAnnotateSelection(sel)}
                 onAskSelection={(sel) => {

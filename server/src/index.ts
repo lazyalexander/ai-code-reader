@@ -11,7 +11,15 @@ import {
 } from './agyRunner.js';
 import { ReaderDatabase, hashSnippet } from './db.js';
 import { eventBus } from './events.js';
-import { describeContext, listTree, readFileSlice, searchRepo, validateRange } from './fsReader.js';
+import {
+  describeContext,
+  getGitHeadInfo,
+  listTree,
+  readFileSlice,
+  reanchorSnippet,
+  searchRepo,
+  validateRange,
+} from './fsReader.js';
 import { LspManager } from './lspManager.js';
 import { McpHttpRouter } from './mcpServer.js';
 import {
@@ -29,8 +37,28 @@ const db = new ReaderDatabase();
 const mcpRouter = new McpHttpRouter(db);
 const lspManager = new LspManager();
 
+const ALLOWED_ORIGINS = new Set(
+  (
+    process.env.ALLOWED_ORIGINS ||
+    `http://localhost:5173,http://127.0.0.1:5173,http://localhost:${PORT},http://127.0.0.1:${PORT}`
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
 const app = express();
-app.use(cors());
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || ALLOWED_ORIGINS.has(origin)) {
+        cb(null, true);
+      } else {
+        cb(new Error(`Origin not allowed by CORS: ${origin}`));
+      }
+    },
+  })
+);
 app.use(express.json({ limit: '4mb' }));
 
 // --- Health ---
@@ -72,6 +100,29 @@ app.get('/api/projects', (_req, res) => {
   res.json({ projects: db.listProjects() });
 });
 
+function buildProjectBundle(projectInput: NonNullable<ReturnType<typeof db.getProject>>) {
+  const gitInfo = getGitHeadInfo(projectInput.rootPath);
+  let project = projectInput;
+  if (!project.pinnedCommit && gitInfo.commit) {
+    project = db.setProjectPinnedCommit(project.id, gitInfo.commit) ?? project;
+  }
+  const commitChanged = Boolean(
+    project.pinnedCommit && gitInfo.commit && project.pinnedCommit !== gitInfo.commit
+  );
+  return {
+    project,
+    gitInfo,
+    commitChanged,
+    context: db.getReaderContext(project.id),
+    plans: db.listReadingPlans(project.id),
+    fileGuides: db.listFileGuides(project.id),
+    diagrams: db.listDiagrams(project.id),
+    annotations: db.listAnnotations(project.id),
+    qaMessages: db.listQaMessages(project.id),
+    trail: db.listTrailEntries(project.id),
+  };
+}
+
 app.post('/api/projects', (req, res) => {
   const schema = z.object({
     rootPath: z.string().min(1),
@@ -87,15 +138,7 @@ app.post('/api/projects', (req, res) => {
     // Verify directory exists and is readable
     listTree(parsed.data.rootPath, '', 1);
     const project = db.upsertProject(parsed.data.rootPath, parsed.data.name);
-    res.json({
-      project,
-      context: db.getReaderContext(project.id),
-      plans: db.listReadingPlans(project.id),
-      fileGuides: db.listFileGuides(project.id),
-      diagrams: db.listDiagrams(project.id),
-      annotations: db.listAnnotations(project.id),
-      qaMessages: db.listQaMessages(project.id),
-    });
+    res.json(buildProjectBundle(project));
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
@@ -107,15 +150,115 @@ app.get('/api/projects/:id', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
+  res.json(buildProjectBundle(project));
+});
+
+app.post('/api/projects/:id/pin-commit', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const gitInfo = getGitHeadInfo(project.rootPath);
+  const updatedProject = db.setProjectPinnedCommit(project.id, gitInfo.commit) ?? project;
+  lspManager.resetProject(project.rootPath);
+
+  // Batch re-anchor all annotations in the project against current files
+  const allAnns = db.listAnnotations(project.id);
+  const byFile = new Map<string, typeof allAnns>();
+  for (const a of allAnns) {
+    const list = byFile.get(a.filePath) ?? [];
+    list.push(a);
+    byFile.set(a.filePath, list);
+  }
+
+  let exact = 0;
+  let relocated = 0;
+  let stale = 0;
+  for (const [fp, anns] of byFile.entries()) {
+    let content: string | null = null;
+    try {
+      content = readFileSlice(project.rootPath, fp).content;
+    } catch {
+      stale += anns.length;
+      continue;
+    }
+    for (const a of anns) {
+      const check = reanchorSnippet(
+        content,
+        a.startLine,
+        a.endLine,
+        a.codeSnippet,
+        a.codeHash,
+        hashSnippet
+      );
+      if (check.status === 'exact') {
+        exact++;
+      } else if (check.status === 'relocated') {
+        relocated++;
+        const saved = db.updateAnnotationLines(a.id, check.startLine, check.endLine);
+        if (saved) {
+          eventBus.emit({
+            type: 'annotation_upserted',
+            projectId: project.id,
+            annotation: { ...saved, anchorStatus: 'relocated' },
+          });
+        }
+      } else {
+        stale++;
+      }
+    }
+  }
+
   res.json({
-    project,
-    context: db.getReaderContext(project.id),
-    plans: db.listReadingPlans(project.id),
-    fileGuides: db.listFileGuides(project.id),
-    diagrams: db.listDiagrams(project.id),
-    annotations: db.listAnnotations(project.id),
-    qaMessages: db.listQaMessages(project.id),
+    project: updatedProject,
+    gitInfo,
+    commitChanged: false,
+    reanchorSummary: { exact, relocated, stale },
   });
+});
+
+// --- Reading Trail ---
+app.get('/api/projects/:id/trail', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ trail: db.listTrailEntries(project.id) });
+});
+
+app.post('/api/projects/:id/trail', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const schema = z.object({
+    filePath: z.string().min(1),
+    line: z.number().int().positive().default(1),
+    symbolName: z.string().nullable().optional(),
+    source: z
+      .enum(['file_tree', 'definition', 'reference', 'guide', 'plan', 'outline', 'diagram', 'search'])
+      .default('file_tree'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const entry = db.addTrailEntry({ projectId: project.id, ...parsed.data });
+  res.json({ entry });
+});
+
+app.delete('/api/projects/:id/trail', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  db.clearTrail(project.id);
+  res.json({ cleared: true });
 });
 
 app.post('/api/projects/:id/context', (req, res) => {
@@ -174,7 +317,37 @@ app.get('/api/projects/:id/file', (req, res) => {
   const endLine = req.query.endLine ? Number(req.query.endLine) : undefined;
   try {
     const file = readFileSlice(project.rootPath, relPath, startLine, endLine);
-    const annotations = db.listAnnotations(project.id, relPath);
+    const rawAnnotations = db.listAnnotations(project.id, relPath);
+    // Only run re-anchoring when full file is loaded
+    const annotations =
+      startLine === undefined && endLine === undefined
+        ? rawAnnotations.map((ann) => {
+            const check = reanchorSnippet(
+              file.content,
+              ann.startLine,
+              ann.endLine,
+              ann.codeSnippet,
+              ann.codeHash,
+              hashSnippet
+            );
+            if (check.status === 'relocated') {
+              const updated = db.updateAnnotationLines(ann.id, check.startLine, check.endLine);
+              const finalAnn = { ...(updated ?? ann), anchorStatus: 'relocated' as const };
+              eventBus.emit({
+                type: 'annotation_upserted',
+                projectId: project.id,
+                annotation: finalAnn,
+              });
+              return finalAnn;
+            }
+            return {
+              ...ann,
+              startLine: check.startLine,
+              endLine: check.endLine,
+              anchorStatus: check.status,
+            };
+          })
+        : rawAnnotations;
     res.json({ file, annotations });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });

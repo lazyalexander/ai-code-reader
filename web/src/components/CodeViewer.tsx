@@ -2,6 +2,7 @@ import Editor, { loader, type OnMount } from '@monaco-editor/react';
 import {
   ArrowLeft,
   ArrowRight,
+  Clock,
   Crosshair,
   Eye,
   EyeOff,
@@ -15,8 +16,9 @@ import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import type { Annotation, LspLocation } from '../types';
+import type { Annotation, LspLocation, ReadingTrailEntry } from '../types';
 import { ExplainPopover } from './ExplainPopover';
+import { TrailPopover } from './TrailPopover';
 
 (self as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
   getWorker(_: unknown, label: string) {
@@ -50,8 +52,11 @@ interface CodeViewerProps {
   annotating: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  trail: ReadingTrailEntry[];
   onGoBack: () => void;
   onGoForward: () => void;
+  onJumpTrail: (entry: ReadingTrailEntry) => void;
+  onClearTrail: () => void;
   onNavigateLocation: (loc: LspLocation, fromFile: string, fromLine: number) => void;
   onFindReferences: (filePath: string, line: number, column: number, symbolLabel: string) => void;
   onNotify: (msg: string) => void;
@@ -126,8 +131,11 @@ export function CodeViewer({
   annotating,
   canGoBack,
   canGoForward,
+  trail,
   onGoBack,
   onGoForward,
+  onJumpTrail,
+  onClearTrail,
   onNavigateLocation,
   onFindReferences,
   onNotify,
@@ -142,6 +150,7 @@ export function CodeViewer({
   const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const viewZoneIdsRef = useRef<string[]>([]);
   const [showAnnotations, setShowAnnotations] = useState(true);
+  const [showTrail, setShowTrail] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [selection, setSelection] = useState<CodeSelection | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
@@ -154,6 +163,8 @@ export function CodeViewer({
   const isMouseDownRef = useRef(false);
   const settleTimerRef = useRef<number | null>(null);
 
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const filePathRef = useRef(filePath);
   filePathRef.current = filePath;
   const onNavigateRef = useRef(onNavigateLocation);
@@ -235,7 +246,7 @@ export function CodeViewer({
     }
     try {
       const { locations } = await api.lspDefinition(
-        projectId,
+        projectIdRef.current,
         currentPath,
         pos.lineNumber,
         pos.column
@@ -536,6 +547,26 @@ export function CodeViewer({
         left.appendChild(badge);
         left.appendChild(titleEl);
 
+        if (ann.anchorStatus === 'relocated') {
+          const movedBadge = document.createElement('span');
+          movedBadge.textContent = '已自动重定位';
+          movedBadge.style.fontSize = '10px';
+          movedBadge.style.padding = '1px 5px';
+          movedBadge.style.borderRadius = '4px';
+          movedBadge.style.background = 'rgba(63, 185, 80, 0.18)';
+          movedBadge.style.color = '#3fb950';
+          left.appendChild(movedBadge);
+        } else if (ann.anchorStatus === 'stale') {
+          const staleBadge = document.createElement('span');
+          staleBadge.textContent = '代码已变更';
+          staleBadge.style.fontSize = '10px';
+          staleBadge.style.padding = '1px 5px';
+          staleBadge.style.borderRadius = '4px';
+          staleBadge.style.background = 'rgba(210, 153, 34, 0.2)';
+          staleBadge.style.color = '#d29922';
+          left.appendChild(staleBadge);
+        }
+
         const actions = document.createElement('div');
         actions.style.display = 'flex';
         actions.style.alignItems = 'center';
@@ -630,7 +661,7 @@ export function CodeViewer({
   }, [filePath, content, annotations, showAnnotations, collapsedIds, onDeleteAnnotation]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
       <div className="editor-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
           <button
@@ -650,6 +681,15 @@ export function CodeViewer({
             title="前进到下一位置"
           >
             <ArrowRight size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setShowTrail((v) => !v)}
+            title="查看持久化阅读轨迹"
+            style={{ color: showTrail ? 'var(--accent)' : undefined }}
+          >
+            <Clock size={14} />
           </button>
           <div
             style={{
@@ -729,6 +769,15 @@ export function CodeViewer({
           </button>
         </div>
       </div>
+
+      {showTrail && (
+        <TrailPopover
+          entries={trail}
+          onJump={onJumpTrail}
+          onClear={onClearTrail}
+          onClose={() => setShowTrail(false)}
+        />
+      )}
 
       <div ref={editorBodyRef} className="editor-body">
         {filePath ? (

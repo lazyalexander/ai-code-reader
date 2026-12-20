@@ -5,6 +5,7 @@ import type {
   DiagramKind,
   FileGuide,
   FileGuideItem,
+  GitHeadInfo,
   GuideMode,
   LspLocation,
   LspSymbolNode,
@@ -12,8 +13,10 @@ import type {
   Project,
   ProjectBundle,
   ReaderContext,
+  ReadingTrailEntry,
   SearchMatch,
   StepStatus,
+  TrailSource,
   TreeEntry,
 } from './types';
 
@@ -345,5 +348,29 @@ export const api = {
 
   deleteDiagram(id: string): Promise<{ deleted: boolean }> {
     return requestJson(`/api/diagrams/${id}`, { method: 'DELETE' });
+  },
+
+  pinCommit(projectId: string): Promise<{
+    project: Project;
+    gitInfo: GitHeadInfo;
+    commitChanged: boolean;
+    reanchorSummary: { exact: number; relocated: number; stale: number };
+  }> {
+    return requestJson(`/api/projects/${projectId}/pin-commit`, { method: 'POST' });
+  },
+
+  addTrailEntry(
+    projectId: string,
+    payload: { filePath: string; line: number; symbolName?: string | null; source: TrailSource }
+  ): Promise<{ entry: ReadingTrailEntry }> {
+    return requestJson(`/api/projects/${projectId}/trail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  clearTrail(projectId: string): Promise<{ cleared: boolean }> {
+    return requestJson(`/api/projects/${projectId}/trail`, { method: 'DELETE' });
   },
 };

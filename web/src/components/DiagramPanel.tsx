@@ -18,7 +18,7 @@ import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types'
 mermaid.initialize({
   startOnLoad: false,
   theme: 'dark',
-  securityLevel: 'loose',
+  securityLevel: 'strict',
   flowchart: { curve: 'basis' },
   themeVariables: {
     darkMode: true,

@@ -7,8 +7,35 @@ export interface Project {
   name: string;
   rootPath: string;
   agyConversationId: string | null;
+  pinnedCommit: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface GitHeadInfo {
+  commit: string | null;
+  branch: string | null;
+  dirty: boolean;
+}
+
+export type TrailSource =
+  | 'file_tree'
+  | 'definition'
+  | 'reference'
+  | 'guide'
+  | 'plan'
+  | 'outline'
+  | 'diagram'
+  | 'search';
+
+export interface ReadingTrailEntry {
+  id: string;
+  projectId: string;
+  filePath: string;
+  line: number;
+  symbolName: string | null;
+  source: TrailSource;
+  visitedAt: string;
 }
 
 export interface ReaderContext {
@@ -58,6 +85,7 @@ export interface Annotation {
   title: string;
   contentMd: string;
   sourceType: AnnotationSource;
+  anchorStatus?: 'exact' | 'relocated' | 'stale';
   createdAt: string;
   updatedAt: string;
 }

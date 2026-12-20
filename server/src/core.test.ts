@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { hashSnippet } from './db.js';
+import { reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import {
+  buildDeterministicDepDiagram,
+  computeFileReadingOrder,
+  type PyDepGraph,
+} from './pyAnalyzer.js';
+
+describe('fsReader security & validation', () => {
+  it('blocks path traversal and symlink escape outside project root', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-root-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-out-'));
+    try {
+      const secretFile = path.join(outsideDir, 'secret.txt');
+      fs.writeFileSync(secretFile, 'top-secret', 'utf8');
+      const okFile = path.join(tmpRoot, 'main.py');
+      fs.writeFileSync(okFile, 'line1\nline2\nline3\n', 'utf8');
+      const symlinkPath = path.join(tmpRoot, 'escape.txt');
+      fs.symlinkSync(secretFile, symlinkPath);
+
+      assert.equal(resolveSafePath(tmpRoot, 'main.py'), okFile);
+      assert.throws(() => resolveSafePath(tmpRoot, '../outside.txt'), /escapes project root/);
+      assert.throws(() => resolveSafePath(tmpRoot, 'escape.txt'), /Symlink escapes project root/);
+
+      const good = validateRange(tmpRoot, 'main.py', 1, 3);
+      assert.equal(good.ok, true);
+      const oob = validateRange(tmpRoot, 'main.py', 1, 99);
+      assert.equal(oob.ok, false);
+      const missing = validateRange(tmpRoot, 'nope.py', 1, 1);
+      assert.equal(missing.ok, false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('reanchorSnippet', () => {
+  const snippet = 'def schedule(self):\n    ready = self.queue\n    return ready';
+  const hash = hashSnippet(snippet);
+
+  it('returns exact when lines match unchanged', () => {
+    const content = `# header\n# two\n${snippet}\n# tail`;
+    const res = reanchorSnippet(content, 3, 5, snippet, hash, hashSnippet);
+    assert.deepEqual(res, { status: 'exact', startLine: 3, endLine: 5 });
+  });
+
+  it('relocates exact snippet after line insertion', () => {
+    const pad = Array(12).fill('# pad').join('\n');
+    const content = `${pad}\n${snippet}\n# end`;
+    const res = reanchorSnippet(content, 3, 5, snippet, hash, hashSnippet);
+    assert.deepEqual(res, { status: 'relocated', startLine: 13, endLine: 15 });
+  });
+
+  it('relocates fuzzy snippet after minor in-block edit', () => {
+    const pad = Array(8).fill('# pad').join('\n');
+    const edited = 'def schedule(self):\n    ready = self.active_queue\n    return ready';
+    const content = `${pad}\n${edited}\n# end`;
+    const res = reanchorSnippet(content, 3, 5, snippet, hash, hashSnippet);
+    assert.deepEqual(res, { status: 'relocated', startLine: 9, endLine: 11 });
+  });
+
+  it('marks stale when block was removed', () => {
+    const content = 'alpha\nbeta\ngamma';
+    const res = reanchorSnippet(content, 10, 12, snippet, hash, hashSnippet);
+    assert.equal(res.status, 'stale');
+    assert.equal(res.startLine, 3);
+    assert.equal(res.endLine, 3);
+  });
+});
+
+describe('pyAnalyzer ordering & Mermaid dep graph', () => {
+  const graph: PyDepGraph = {
+    totalPyFiles: 5,
+    files: {
+      'pkg/entry.py': {
+        lineCount: 100,
+        imports: ['pkg/core.py', 'pkg/logger.py'],
+        symbols: [{ name: 'App', kind: 'class', line: 10 }],
+      },
+      'pkg/core.py': {
+        lineCount: 300,
+        imports: ['pkg/pool.py', 'pkg/logger.py'],
+        symbols: [{ name: 'EngineCore', kind: 'class', line: 20 }],
+      },
+      'pkg/pool.py': {
+        lineCount: 150,
+        imports: ['pkg/types.py'],
+        symbols: [{ name: 'BlockPool', kind: 'class', line: 5 }],
+      },
+      'pkg/types.py': {
+        lineCount: 50,
+        imports: [],
+        symbols: [{ name: 'Block', kind: 'class', line: 1 }],
+      },
+      'pkg/logger.py': {
+        lineCount: 40,
+        imports: [],
+        symbols: [{ name: 'init_logger', kind: 'def', line: 1 }],
+      },
+    },
+  };
+
+  it('prioritizes orchestrator over logger in top_down and leaves first in bottom_up', () => {
+    const td = computeFileReadingOrder(graph, { mode: 'top_down', entryFile: 'pkg/entry.py' });
+    assert.equal(td.items[0].filePath, 'pkg/entry.py');
+    assert.equal(td.items[1].filePath, 'pkg/core.py');
+
+    const bu = computeFileReadingOrder(graph, { mode: 'bottom_up' });
+    assert.equal(bu.items[0].layer, 0);
+    assert.equal(bu.items[bu.items.length - 1].filePath, 'pkg/entry.py');
+
+    const diagram = buildDeterministicDepDiagram(graph, td.items);
+    assert.ok(diagram.mermaidCode.startsWith('flowchart TD'));
+    assert.ok(diagram.edgeCount >= 4);
+    assert.equal(diagram.nodeLinks.N1.filePath, 'pkg/entry.py');
+  });
+});

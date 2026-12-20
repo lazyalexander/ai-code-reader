@@ -72,7 +72,7 @@ class PyrightSession {
   private nextId = 1;
   private pending = new Map<number, PendingReq>();
   private recvBuf = Buffer.alloc(0);
-  private openedUris = new Set<string>();
+  private openedDocs = new Map<string, { mtimeMs: number; version: number }>();
   private initPromise: Promise<void> | null = null;
   private pythonPath: string | undefined;
 
@@ -98,13 +98,14 @@ class PyrightSession {
     this.proc = proc;
 
     proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));
+    proc.stderr.resume();
     proc.on('exit', () => {
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
         p.reject(new Error('pyright-langserver exited unexpectedly'));
       }
       this.pending.clear();
-      this.openedUris.clear();
+      this.openedDocs.clear();
       this.proc = null;
       this.initPromise = null;
     });
@@ -253,9 +254,12 @@ class PyrightSession {
     await this.ensureStarted();
     const absPath = resolveSafePath(this.rootPath, relPath);
     const uri = pathToFileURL(absPath).href;
-    if (!this.openedUris.has(uri)) {
+    const mtimeMs = fs.statSync(absPath).mtimeMs;
+    const existing = this.openedDocs.get(uri);
+
+    if (!existing) {
       const text = fs.readFileSync(absPath, 'utf8');
-      this.openedUris.add(uri);
+      this.openedDocs.set(uri, { mtimeMs, version: 1 });
       this.notify('textDocument/didOpen', {
         textDocument: {
           uri,
@@ -263,6 +267,14 @@ class PyrightSession {
           version: 1,
           text,
         },
+      });
+    } else if (existing.mtimeMs !== mtimeMs) {
+      const text = fs.readFileSync(absPath, 'utf8');
+      const nextVersion = existing.version + 1;
+      this.openedDocs.set(uri, { mtimeMs, version: nextVersion });
+      this.notify('textDocument/didChange', {
+        textDocument: { uri, version: nextVersion },
+        contentChanges: [{ text }],
       });
     }
     return uri;
@@ -457,6 +469,15 @@ export class LspManager {
 
   documentSymbols(rootPath: string, relPath: string) {
     return this.getSession(rootPath).documentSymbols(relPath);
+  }
+
+  resetProject(rootPath: string): void {
+    const resolved = path.resolve(rootPath);
+    const existing = this.sessions.get(resolved);
+    if (existing) {
+      existing.close();
+      this.sessions.delete(resolved);
+    }
   }
 
   closeAll(): void {

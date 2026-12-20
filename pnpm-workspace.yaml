@@ -1,9 +1,0 @@
-packages:
-  - server
-  - web
-
-allowBuilds:
-  esbuild: set this to true or false
-
-onlyBuiltDependencies:
-  - esbuild

@@ -31,6 +31,13 @@ export function resolveSafePath(rootPath: string, relPath = ''): string {
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error(`Path escapes project root: ${relPath}`);
   }
+  if (fs.existsSync(target) && fs.existsSync(root)) {
+    const realRoot = fs.realpathSync(root);
+    const realTarget = fs.realpathSync(target);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error(`Symlink escapes project root: ${relPath}`);
+    }
+  }
   return target;
 }
 
@@ -273,4 +280,129 @@ export function describeContext(
   }
 
   return { scope, imports };
+}
+
+// --- Git Head Info ---
+
+export interface GitHeadInfo {
+  commit: string | null;
+  branch: string | null;
+  dirty: boolean;
+}
+
+export function getGitHeadInfo(rootPath: string): GitHeadInfo {
+  const root = path.resolve(rootPath);
+  const rev = spawnSync('git', ['-C', root, 'rev-parse', '--short', 'HEAD'], {
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  if (rev.error || rev.status !== 0) {
+    return { commit: null, branch: null, dirty: false };
+  }
+  const commit = rev.stdout.trim() || null;
+
+  const br = spawnSync('git', ['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  const branch = br.status === 0 ? br.stdout.trim() || null : null;
+
+  const st = spawnSync('git', ['-C', root, 'status', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  const dirty = st.status === 0 ? st.stdout.trim().length > 0 : false;
+
+  return { commit, branch, dirty };
+}
+
+// --- Annotation Re-anchoring (handles line drift after git pull / edits) ---
+
+export interface ReanchorResult {
+  status: 'exact' | 'relocated' | 'stale';
+  startLine: number;
+  endLine: number;
+}
+
+export function reanchorSnippet(
+  fileContent: string,
+  startLine: number,
+  endLine: number,
+  codeSnippet: string,
+  codeHash: string,
+  hashFn: (s: string) => string
+): ReanchorResult {
+  const lines = fileContent.split(/\r?\n/);
+  const total = lines.length;
+  const clampedStart = Math.max(1, Math.min(startLine, total));
+  const clampedEnd = Math.max(clampedStart, Math.min(endLine, total));
+
+  const currentSlice = lines.slice(clampedStart - 1, clampedEnd).join('\n');
+  if (hashFn(currentSlice) === codeHash) {
+    return { status: 'exact', startLine: clampedStart, endLine: clampedEnd };
+  }
+
+  const trimmedSnippet = codeSnippet.replace(/\r\n/g, '\n').trim();
+  if (!trimmedSnippet) {
+    return { status: 'stale', startLine: clampedStart, endLine: clampedEnd };
+  }
+
+  const snippetLines = trimmedSnippet.split('\n');
+  const winLen = snippetLines.length;
+
+  // 1) Exact normalized hash match across sliding windows, preferring closest to original startLine
+  let bestExactStart = -1;
+  let bestExactDist = Infinity;
+  for (let i = 0; i <= total - winLen; i++) {
+    const candidate = lines.slice(i, i + winLen).join('\n');
+    if (hashFn(candidate) === codeHash) {
+      const dist = Math.abs(i + 1 - startLine);
+      if (dist < bestExactDist) {
+        bestExactDist = dist;
+        bestExactStart = i + 1;
+      }
+    }
+  }
+  if (bestExactStart > 0) {
+    return {
+      status: 'relocated',
+      startLine: bestExactStart,
+      endLine: bestExactStart + winLen - 1,
+    };
+  }
+
+  // 2) Fuzzy line-overlap match for minor in-block edits (requires >= 65% trimmed non-empty line match)
+  const targetNorm = snippetLines.map((l) => l.trim()).filter(Boolean);
+  if (targetNorm.length >= 2) {
+    const firstKey = targetNorm[0];
+    let bestStart = -1;
+    let bestScore = 0;
+    let bestDist = Infinity;
+
+    for (let i = 0; i <= total - winLen; i++) {
+      if (lines[i].trim() !== firstKey) continue;
+      const candSet = new Set(lines.slice(i, i + winLen).map((l) => l.trim()).filter(Boolean));
+      let hits = 0;
+      for (const tl of targetNorm) {
+        if (candSet.has(tl)) hits++;
+      }
+      const score = hits / targetNorm.length;
+      const dist = Math.abs(i + 1 - startLine);
+      if (score >= 0.65 && (score > bestScore || (score === bestScore && dist < bestDist))) {
+        bestScore = score;
+        bestDist = dist;
+        bestStart = i + 1;
+      }
+    }
+
+    if (bestStart > 0) {
+      return {
+        status: 'relocated',
+        startLine: bestStart,
+        endLine: Math.min(total, bestStart + winLen - 1),
+      };
+    }
+  }
+
+  return { status: 'stale', startLine: clampedStart, endLine: clampedEnd };
 }

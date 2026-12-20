@@ -503,10 +503,23 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
 export class McpHttpRouter {
   private sessions = new Map<
     string,
-    { server: McpServer; transport: StreamableHTTPServerTransport }
+    { server: McpServer; transport: StreamableHTTPServerTransport; lastActiveAt: number }
   >();
+  private gcTimer: NodeJS.Timeout;
 
-  constructor(private db: ReaderDatabase) {}
+  constructor(private db: ReaderDatabase, private idleTtlMs = 10 * 60 * 1000) {
+    this.gcTimer = setInterval(() => {
+      const cutoff = Date.now() - this.idleTtlMs;
+      for (const [sid, session] of this.sessions.entries()) {
+        if (session.lastActiveAt < cutoff) {
+          this.sessions.delete(sid);
+          void session.transport.close().catch(() => {});
+          void session.server.close().catch(() => {});
+        }
+      }
+    }, 2 * 60 * 1000);
+    this.gcTimer.unref();
+  }
 
   async handleRequest(req: Request, res: Response): Promise<void> {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
@@ -514,6 +527,7 @@ export class McpHttpRouter {
     if (req.method === 'POST') {
       if (sessionId && this.sessions.has(sessionId)) {
         const session = this.sessions.get(sessionId)!;
+        session.lastActiveAt = Date.now();
         await session.transport.handleRequest(req, res, req.body);
         return;
       }
@@ -523,7 +537,7 @@ export class McpHttpRouter {
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sid) => {
-            this.sessions.set(sid, { server, transport });
+            this.sessions.set(sid, { server, transport, lastActiveAt: Date.now() });
           },
           onsessionclosed: (sid) => {
             this.sessions.delete(sid);
@@ -555,6 +569,7 @@ export class McpHttpRouter {
         return;
       }
       const session = this.sessions.get(sessionId)!;
+      session.lastActiveAt = Date.now();
       await session.transport.handleRequest(req, res);
       return;
     }
@@ -563,6 +578,7 @@ export class McpHttpRouter {
   }
 
   async closeAll(): Promise<void> {
+    clearInterval(this.gcTimer);
     for (const { transport, server } of this.sessions.values()) {
       await transport.close().catch(() => {});
       await server.close().catch(() => {});

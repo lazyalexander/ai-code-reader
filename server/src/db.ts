@@ -19,7 +19,9 @@ import type {
   QaMessage,
   ReaderContext,
   ReadingPlan,
+  ReadingTrailEntry,
   StepStatus,
+  TrailSource,
 } from './types.js';
 
 export function hashSnippet(snippet: string): string {
@@ -60,6 +62,7 @@ export class ReaderDatabase {
         name TEXT NOT NULL,
         root_path TEXT NOT NULL UNIQUE,
         agy_conversation_id TEXT,
+        pinned_commit TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -183,7 +186,26 @@ export class ReaderDatabase {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS reading_trail (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        file_path TEXT NOT NULL,
+        line INTEGER NOT NULL,
+        symbol_name TEXT,
+        source TEXT NOT NULL,
+        visited_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_trail_project_time
+        ON reading_trail(project_id, visited_at DESC);
     `);
+
+    // Safe migration for existing databases created before pinned_commit existed
+    const cols = this.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'pinned_commit')) {
+      this.db.exec('ALTER TABLE projects ADD COLUMN pinned_commit TEXT');
+    }
   }
 
   close(): void {
@@ -246,6 +268,83 @@ export class ReaderDatabase {
     this.db
       .prepare('UPDATE projects SET agy_conversation_id = ?, updated_at = ? WHERE id = ?')
       .run(conversationId, nowIso(), projectId);
+  }
+
+  setProjectPinnedCommit(projectId: string, commit: string | null): Project | null {
+    this.db
+      .prepare('UPDATE projects SET pinned_commit = ?, updated_at = ? WHERE id = ?')
+      .run(commit, nowIso(), projectId);
+    return this.getProject(projectId);
+  }
+
+  updateAnnotationLines(id: string, startLine: number, endLine: number): Annotation | null {
+    this.db
+      .prepare('UPDATE annotations SET start_line = ?, end_line = ?, updated_at = ? WHERE id = ?')
+      .run(startLine, endLine, nowIso(), id);
+    return this.getAnnotation(id);
+  }
+
+  // --- Reading Trail ---
+
+  addTrailEntry(input: {
+    projectId: string;
+    filePath: string;
+    line: number;
+    symbolName?: string | null;
+    source: TrailSource;
+  }): ReadingTrailEntry {
+    const latest = this.db
+      .prepare('SELECT * FROM reading_trail WHERE project_id = ? ORDER BY visited_at DESC LIMIT 1')
+      .get(input.projectId) as Record<string, unknown> | undefined;
+
+    const now = nowIso();
+    if (
+      latest &&
+      String(latest.file_path) === input.filePath &&
+      Math.abs(Number(latest.line) - input.line) <= 10
+    ) {
+      this.db
+        .prepare('UPDATE reading_trail SET line = ?, symbol_name = ?, source = ?, visited_at = ? WHERE id = ?')
+        .run(input.line, input.symbolName ?? null, input.source, now, String(latest.id));
+      const updated = this.db
+        .prepare('SELECT * FROM reading_trail WHERE id = ?')
+        .get(String(latest.id)) as Record<string, unknown>;
+      return mapTrailEntry(updated);
+    }
+
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO reading_trail (id, project_id, file_path, line, symbol_name, source, visited_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.projectId, input.filePath, input.line, input.symbolName ?? null, input.source, now);
+
+    // Keep last 120 entries per project
+    this.db
+      .prepare(
+        `DELETE FROM reading_trail
+         WHERE project_id = ? AND id NOT IN (
+           SELECT id FROM reading_trail WHERE project_id = ? ORDER BY visited_at DESC LIMIT 120
+         )`
+      )
+      .run(input.projectId, input.projectId);
+
+    const row = this.db
+      .prepare('SELECT * FROM reading_trail WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return mapTrailEntry(row);
+  }
+
+  listTrailEntries(projectId: string, limit = 60): ReadingTrailEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM reading_trail WHERE project_id = ? ORDER BY visited_at DESC LIMIT ?')
+      .all(projectId, limit) as Record<string, unknown>[];
+    return rows.map(mapTrailEntry);
+  }
+
+  clearTrail(projectId: string): void {
+    this.db.prepare('DELETE FROM reading_trail WHERE project_id = ?').run(projectId);
   }
 
   // --- Reader Context ---
@@ -959,8 +1058,21 @@ function mapProject(row: Record<string, unknown>): Project {
     name: String(row.name),
     rootPath: String(row.root_path),
     agyConversationId: row.agy_conversation_id ? String(row.agy_conversation_id) : null,
+    pinnedCommit: row.pinned_commit ? String(row.pinned_commit) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTrailEntry(row: Record<string, unknown>): ReadingTrailEntry {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    filePath: String(row.file_path),
+    line: Number(row.line),
+    symbolName: row.symbol_name ? String(row.symbol_name) : null,
+    source: String(row.source) as TrailSource,
+    visitedAt: String(row.visited_at),
   };
 }
 
