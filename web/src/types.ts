@@ -93,6 +93,26 @@ export interface PySymbolInfo {
   line: number;
 }
 
+export interface LspLocation {
+  filePath: string;
+  isExternal: boolean;
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+  preview?: string;
+}
+
+export interface LspSymbolNode {
+  name: string;
+  detail?: string;
+  kind: string;
+  line: number;
+  endLine: number;
+  column: number;
+  children: LspSymbolNode[];
+}
+
 export type GuideMode = 'top_down' | 'bottom_up';
 
 export interface FileGuideItem {

@@ -6,6 +6,7 @@ import { buildExplainPrompt, buildGuideEnrichPrompt, buildTopicGuidePrompt, runA
 import { ReaderDatabase, hashSnippet } from './db.js';
 import { eventBus } from './events.js';
 import { describeContext, listTree, readFileSlice, searchRepo, validateRange } from './fsReader.js';
+import { LspManager } from './lspManager.js';
 import { McpHttpRouter } from './mcpServer.js';
 import {
   buildTopicMapSummary,
@@ -19,6 +20,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 
 const db = new ReaderDatabase();
 const mcpRouter = new McpHttpRouter(db);
+const lspManager = new LspManager();
 
 const app = express();
 app.use(cors());
@@ -815,6 +817,117 @@ app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
   }
 });
 
+// --- Python LSP (Pyright: definition, references, hover, outline) ---
+function parseLspQuery(
+  rootPath: string,
+  query: Record<string, unknown>,
+  requirePosition: boolean
+):
+  | { ok: true; filePath: string; line: number; column: number }
+  | { ok: false; error: string } {
+  const rel = typeof query.path === 'string' ? query.path : '';
+  if (!rel) return { ok: false, error: 'Missing query parameter: path' };
+  const line = Number(query.line || 1);
+  const column = Number(query.column || 1);
+  if (requirePosition && (!Number.isFinite(line) || line < 1 || !Number.isFinite(column) || column < 1)) {
+    return { ok: false, error: 'Invalid line or column' };
+  }
+  const check = validateRange(rootPath, rel, requirePosition ? line : undefined);
+  if (!check.ok) return { ok: false, error: check.error };
+  return { ok: true, filePath: check.path, line, column };
+}
+
+app.get('/api/projects/:id/lsp/definition', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const parsed = parseLspQuery(project.rootPath, req.query as Record<string, unknown>, true);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  try {
+    const locations = await lspManager.definition(
+      project.rootPath,
+      parsed.filePath,
+      parsed.line,
+      parsed.column
+    );
+    res.json({ locations });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/lsp/references', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const parsed = parseLspQuery(project.rootPath, req.query as Record<string, unknown>, true);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  try {
+    const locations = await lspManager.references(
+      project.rootPath,
+      parsed.filePath,
+      parsed.line,
+      parsed.column
+    );
+    res.json({ locations });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/lsp/hover', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const parsed = parseLspQuery(project.rootPath, req.query as Record<string, unknown>, true);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  try {
+    const contents = await lspManager.hover(
+      project.rootPath,
+      parsed.filePath,
+      parsed.line,
+      parsed.column
+    );
+    res.json({ contents });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/lsp/outline', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const parsed = parseLspQuery(project.rootPath, req.query as Record<string, unknown>, false);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  try {
+    const symbols = await lspManager.documentSymbols(project.rootPath, parsed.filePath);
+    res.json({ symbols });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
 // --- Streamable HTTP MCP Endpoint ---
 app.all('/mcp', async (req, res) => {
   try {
@@ -837,6 +950,7 @@ const server = app.listen(PORT, HOST, () => {
 });
 
 async function shutdown() {
+  lspManager.closeAll();
   await mcpRouter.closeAll();
   db.close();
   server.close(() => process.exit(0));

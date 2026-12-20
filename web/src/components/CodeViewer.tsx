@@ -1,11 +1,21 @@
 import Editor, { loader, type OnMount } from '@monaco-editor/react';
-import { Eye, EyeOff, MessageSquarePlus, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Crosshair,
+  Eye,
+  EyeOff,
+  GitFork,
+  MessageSquarePlus,
+  Sparkles,
+} from 'lucide-react';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
 import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 import { useEffect, useRef, useState } from 'react';
-import type { Annotation } from '../types';
+import { api } from '../api';
+import type { Annotation, LspLocation } from '../types';
 import { ExplainPopover } from './ExplainPopover';
 
 (self as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
@@ -25,13 +35,26 @@ export interface CodeSelection {
   selectedText: string;
 }
 
+export interface FocusTarget {
+  line: number;
+  column?: number;
+  seq: number;
+}
+
 interface CodeViewerProps {
   projectId: string;
   filePath: string | null;
   content: string;
   annotations: Annotation[];
-  focusLine: number | null;
+  focusTarget: FocusTarget | null;
   annotating: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  onGoBack: () => void;
+  onGoForward: () => void;
+  onNavigateLocation: (loc: LspLocation, fromFile: string, fromLine: number) => void;
+  onFindReferences: (filePath: string, line: number, column: number, symbolLabel: string) => void;
+  onNotify: (msg: string) => void;
   onSelectionChange: (sel: CodeSelection | null) => void;
   onAnnotateSelection: (sel: CodeSelection) => void;
   onAskSelection: (sel: CodeSelection) => void;
@@ -99,8 +122,15 @@ export function CodeViewer({
   filePath,
   content,
   annotations,
-  focusLine,
+  focusTarget,
   annotating,
+  canGoBack,
+  canGoForward,
+  onGoBack,
+  onGoForward,
+  onNavigateLocation,
+  onFindReferences,
+  onNotify,
   onSelectionChange,
   onAnnotateSelection,
   onAskSelection,
@@ -126,6 +156,12 @@ export function CodeViewer({
 
   const filePathRef = useRef(filePath);
   filePathRef.current = filePath;
+  const onNavigateRef = useRef(onNavigateLocation);
+  onNavigateRef.current = onNavigateLocation;
+  const onFindRefsRef = useRef(onFindReferences);
+  onFindRefsRef.current = onFindReferences;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const computeAnchor = (editor: monaco.editor.IStandaloneCodeEditor, sel: monaco.Selection) => {
     const startPos = editor.getScrolledVisiblePosition({
@@ -189,9 +225,70 @@ export function CodeViewer({
     onSelectionChange(next);
   };
 
+  const triggerGoToDefinition = async (editor: monaco.editor.IStandaloneCodeEditor) => {
+    const currentPath = filePathRef.current;
+    const pos = editor.getPosition();
+    if (!currentPath || !pos) return;
+    if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
+      onNotifyRef.current('当前仅支持 Python 文件的定义跳转');
+      return;
+    }
+    try {
+      const { locations } = await api.lspDefinition(
+        projectId,
+        currentPath,
+        pos.lineNumber,
+        pos.column
+      );
+      if (locations.length === 0) {
+        onNotifyRef.current('未找到该符号的定义');
+        return;
+      }
+      const first = locations[0];
+      if (first.isExternal) {
+        onNotifyRef.current(`外部库定义: ${first.filePath}:${first.startLine}`);
+        return;
+      }
+      onNavigateRef.current(first, currentPath, pos.lineNumber);
+    } catch (err) {
+      onNotifyRef.current((err as Error).message);
+    }
+  };
+
+  const triggerFindReferences = (editor: monaco.editor.IStandaloneCodeEditor) => {
+    const currentPath = filePathRef.current;
+    const pos = editor.getPosition();
+    const model = editor.getModel();
+    if (!currentPath || !pos || !model) return;
+    if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
+      onNotifyRef.current('当前仅支持 Python 文件的引用查找');
+      return;
+    }
+    const word = model.getWordAtPosition(pos)?.word ?? `L${pos.lineNumber}`;
+    onFindRefsRef.current(currentPath, pos.lineNumber, pos.column, word);
+  };
+
   const handleMount: OnMount = (editor) => {
     editorRef.current = editor;
     decorationsRef.current = editor.createDecorationsCollection();
+
+    editor.addAction({
+      id: 'codereader.gotoDefinition',
+      label: '转到定义 (Pyright)',
+      keybindings: [monaco.KeyCode.F12],
+      contextMenuGroupId: 'navigation',
+      contextMenuOrder: 1,
+      run: () => void triggerGoToDefinition(editor),
+    });
+
+    editor.addAction({
+      id: 'codereader.findReferences',
+      label: '查找所有引用 (Pyright)',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
+      contextMenuGroupId: 'navigation',
+      contextMenuOrder: 2,
+      run: () => triggerFindReferences(editor),
+    });
 
     editor.onMouseDown(() => {
       isMouseDownRef.current = true;
@@ -251,13 +348,122 @@ export function CodeViewer({
     onSelectionChange(null);
   }, [filePath]);
 
-  // Reveal target line
+  // Register Pyright DefinitionProvider, HoverProvider, and cross-file EditorOpener
+  useEffect(() => {
+    const prefix = `/${projectId}/`;
+
+    const extractRel = (uri: monaco.Uri): string | null => {
+      if (uri.scheme !== 'codereader') return null;
+      const p = uri.path.startsWith(prefix) ? uri.path.slice(prefix.length) : uri.path.replace(/^\/+/, '');
+      return decodeURIComponent(p);
+    };
+
+    const defDisposable = monaco.languages.registerDefinitionProvider('python', {
+      async provideDefinition(model, position) {
+        const relPath = extractRel(model.uri);
+        if (!relPath) return [];
+        try {
+          const { locations } = await api.lspDefinition(
+            projectId,
+            relPath,
+            position.lineNumber,
+            position.column
+          );
+          const links: monaco.languages.LocationLink[] = [];
+          for (const loc of locations) {
+            if (loc.isExternal) {
+              onNotifyRef.current(`外部库定义: ${loc.filePath}:${loc.startLine}`);
+              continue;
+            }
+            const targetUri = monaco.Uri.parse(`codereader:///${projectId}/${loc.filePath}`);
+            links.push({
+              uri: targetUri,
+              range: new monaco.Range(
+                loc.startLine,
+                loc.startColumn,
+                loc.endLine,
+                loc.endColumn
+              ),
+            });
+          }
+          return links;
+        } catch {
+          return [];
+        }
+      },
+    });
+
+    const hoverDisposable = monaco.languages.registerHoverProvider('python', {
+      async provideHover(model, position) {
+        const relPath = extractRel(model.uri);
+        if (!relPath) return null;
+        try {
+          const { contents } = await api.lspHover(
+            projectId,
+            relPath,
+            position.lineNumber,
+            position.column
+          );
+          if (!contents) return null;
+          return { contents: [{ value: contents }] };
+        } catch {
+          return null;
+        }
+      },
+    });
+
+    const openerDisposable = monaco.editor.registerEditorOpener({
+      openCodeEditor(source, resource, selectionOrPosition) {
+        const targetRel = extractRel(resource);
+        if (!targetRel) return false;
+
+        let line = 1;
+        let column = 1;
+        if (selectionOrPosition) {
+          if ('startLineNumber' in selectionOrPosition) {
+            line = selectionOrPosition.startLineNumber;
+            column = selectionOrPosition.startColumn;
+          } else if ('lineNumber' in selectionOrPosition) {
+            line = selectionOrPosition.lineNumber;
+            column = selectionOrPosition.column;
+          }
+        }
+
+        const fromRel = extractRel(source.getModel()?.uri ?? resource) ?? filePathRef.current ?? targetRel;
+        const fromLine = source.getPosition()?.lineNumber ?? 1;
+        onNavigateRef.current(
+          {
+            filePath: targetRel,
+            isExternal: false,
+            startLine: line,
+            startColumn: column,
+            endLine: line,
+            endColumn: column,
+          },
+          fromRel,
+          fromLine
+        );
+        return true;
+      },
+    });
+
+    return () => {
+      defDisposable.dispose();
+      hoverDisposable.dispose();
+      openerDisposable.dispose();
+    };
+  }, [projectId]);
+
+  // Reveal target line & column
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !focusLine) return;
-    editor.revealLineInCenter(focusLine);
-    editor.setPosition({ lineNumber: focusLine, column: 1 });
-  }, [focusLine, filePath, content]);
+    if (!editor || !focusTarget) return;
+    editor.revealLineInCenter(focusTarget.line);
+    editor.setPosition({
+      lineNumber: focusTarget.line,
+      column: focusTarget.column ?? 1,
+    });
+  }, [focusTarget, filePath, content]);
 
   // Render decorations & ViewZones for virtual annotations
   useEffect(() => {
@@ -426,20 +632,65 @@ export function CodeViewer({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div className="editor-header">
-        <div
-          style={{
-            fontFamily: 'var(--font-mono)',
-            fontSize: 12,
-            color: filePath ? 'var(--text)' : 'var(--text-muted)',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {filePath ?? '请从左侧文件树或阅读序列中选择一个文件'}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={!canGoBack}
+            onClick={onGoBack}
+            title="后退到上一位置"
+          >
+            <ArrowLeft size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={!canGoForward}
+            onClick={onGoForward}
+            title="前进到下一位置"
+          >
+            <ArrowRight size={14} />
+          </button>
+          <div
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: 12,
+              color: filePath ? 'var(--text)' : 'var(--text-muted)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+            title={filePath ?? undefined}
+          >
+            {filePath ?? '请从左侧文件树或阅读序列中选择一个文件'}
+          </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {filePath && (filePath.endsWith('.py') || filePath.endsWith('.pyi')) && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '3px 7px', fontSize: 12 }}
+                onClick={() => editorRef.current && void triggerGoToDefinition(editorRef.current)}
+                title="转到光标处符号定义 (F12 / Cmd+点击)"
+              >
+                <Crosshair size={13} />
+                定义
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '3px 7px', fontSize: 12 }}
+                onClick={() => editorRef.current && triggerFindReferences(editorRef.current)}
+                title="查找光标处符号的所有引用 (Shift+F12)"
+              >
+                <GitFork size={13} />
+                引用
+              </button>
+            </>
+          )}
           {selection && (
             <>
               <span className="badge" style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>
@@ -485,6 +736,7 @@ export function CodeViewer({
             <Editor
               height="100%"
               theme="vs-dark"
+              path={`codereader:///${projectId}/${filePath}`}
               language={detectLanguage(filePath)}
               value={content}
               onMount={handleMount}

@@ -4,6 +4,8 @@ import type {
   FileGuide,
   FileGuideItem,
   GuideMode,
+  LspLocation,
+  LspSymbolNode,
   PlanStep,
   Project,
   ProjectBundle,
@@ -260,5 +262,52 @@ export const api = {
       onEvent,
       signal
     );
+  },
+
+  lspDefinition(
+    projectId: string,
+    filePath: string,
+    line: number,
+    column: number
+  ): Promise<{ locations: LspLocation[] }> {
+    const params = new URLSearchParams({
+      path: filePath,
+      line: String(line),
+      column: String(column),
+    });
+    return requestJson(`/api/projects/${projectId}/lsp/definition?${params.toString()}`);
+  },
+
+  lspReferences(
+    projectId: string,
+    filePath: string,
+    line: number,
+    column: number
+  ): Promise<{ locations: LspLocation[] }> {
+    const params = new URLSearchParams({
+      path: filePath,
+      line: String(line),
+      column: String(column),
+    });
+    return requestJson(`/api/projects/${projectId}/lsp/references?${params.toString()}`);
+  },
+
+  lspHover(
+    projectId: string,
+    filePath: string,
+    line: number,
+    column: number
+  ): Promise<{ contents: string | null }> {
+    const params = new URLSearchParams({
+      path: filePath,
+      line: String(line),
+      column: String(column),
+    });
+    return requestJson(`/api/projects/${projectId}/lsp/hover?${params.toString()}`);
+  },
+
+  lspOutline(projectId: string, filePath: string): Promise<{ symbols: LspSymbolNode[] }> {
+    const params = new URLSearchParams({ path: filePath });
+    return requestJson(`/api/projects/${projectId}/lsp/outline?${params.toString()}`);
   },
 };

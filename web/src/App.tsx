@@ -3,23 +3,28 @@ import {
   Compass,
   FolderGit2,
   ListOrdered,
+  ListTree,
   Search as SearchIcon,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import { CodeViewer, type CodeSelection } from './components/CodeViewer';
+import { CodeViewer, type CodeSelection, type FocusTarget } from './components/CodeViewer';
 import { FileGuidePanel } from './components/FileGuidePanel';
 import { FileTree } from './components/FileTree';
+import { OutlinePanel } from './components/OutlinePanel';
 import { QaDrawer } from './components/QaDrawer';
 import { ReadingPlanPanel } from './components/ReadingPlanPanel';
+import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
 import type {
   Annotation,
   FileGuide,
   FileGuideItem,
   GuideMode,
+  LspLocation,
+  LspSymbolNode,
   PlanStep,
   Project,
   QaMessage,
@@ -35,11 +40,23 @@ export function App() {
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [repoPathInput, setRepoPathInput] = useState(DEFAULT_REPO_HINT);
 
-  const [leftTab, setLeftTab] = useState<'tree' | 'guide' | 'plan' | 'search'>('tree');
+  const [leftTab, setLeftTab] = useState<'tree' | 'outline' | 'guide' | 'plan' | 'search'>('tree');
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState('');
-  const [focusLine, setFocusLine] = useState<number | null>(null);
+  const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null);
+  const focusSeqRef = useRef(0);
   const [activeStepId, setActiveStepId] = useState<string | null>(null);
+
+  const [outlineSymbols, setOutlineSymbols] = useState<LspSymbolNode[]>([]);
+  const [outlineLoading, setOutlineLoading] = useState(false);
+  const [navHistory, setNavHistory] = useState<Array<{ filePath: string; line: number; column: number }>>([]);
+  const [navIndex, setNavIndex] = useState(-1);
+  const [refsState, setRefsState] = useState<{
+    open: boolean;
+    title: string;
+    locations: LspLocation[];
+    loading: boolean;
+  }>({ open: false, title: '', locations: [], loading: false });
 
   const [plans, setPlans] = useState<ReadingPlan[]>([]);
   const [fileGuides, setFileGuides] = useState<FileGuide[]>([]);
@@ -64,18 +81,76 @@ export function App() {
   const askAbortRef = useRef<AbortController | null>(null);
   const contextSyncTimerRef = useRef<number | null>(null);
 
-  const loadFile = useCallback(async (projectId: string, filePath: string, line?: number) => {
-    try {
-      const res = await api.getFile(projectId, filePath);
-      setActiveFile(filePath);
-      setFileContent(res.file.content);
-      setFocusLine(line ?? null);
-      setErrorBanner(null);
-      await api.updateContext(projectId, { activeFile: filePath }).catch(() => {});
-    } catch (err) {
-      setErrorBanner((err as Error).message);
-    }
+  const triggerFocus = useCallback((line: number, column = 1) => {
+    focusSeqRef.current += 1;
+    setFocusTarget({ line, column, seq: focusSeqRef.current });
   }, []);
+
+  const loadFile = useCallback(
+    async (
+      projectId: string,
+      filePath: string,
+      line?: number,
+      column?: number,
+      recordHistory = true
+    ) => {
+      try {
+        const res = await api.getFile(projectId, filePath);
+        setActiveFile(filePath);
+        setFileContent(res.file.content);
+        if (line !== undefined) {
+          triggerFocus(line, column ?? 1);
+        } else {
+          setFocusTarget(null);
+        }
+        setErrorBanner(null);
+
+        if (recordHistory) {
+          const entry = { filePath, line: line ?? 1, column: column ?? 1 };
+          setNavHistory((prev) => {
+            const sliced = prev.slice(0, navIndex + 1);
+            const last = sliced[sliced.length - 1];
+            if (last && last.filePath === entry.filePath && last.line === entry.line) {
+              return sliced;
+            }
+            const next = [...sliced, entry].slice(-50);
+            setNavIndex(next.length - 1);
+            return next;
+          });
+        }
+
+        await api.updateContext(projectId, { activeFile: filePath }).catch(() => {});
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+      }
+    },
+    [navIndex, triggerFocus]
+  );
+
+  // Auto-load Pyright outline whenever active Python file changes
+  useEffect(() => {
+    if (!activeProject || !activeFile || (!activeFile.endsWith('.py') && !activeFile.endsWith('.pyi'))) {
+      setOutlineSymbols([]);
+      setOutlineLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setOutlineLoading(true);
+    api
+      .lspOutline(activeProject.id, activeFile)
+      .then((res) => {
+        if (!cancelled) setOutlineSymbols(res.symbols);
+      })
+      .catch(() => {
+        if (!cancelled) setOutlineSymbols([]);
+      })
+      .finally(() => {
+        if (!cancelled) setOutlineLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject, activeFile]);
 
   const openProjectById = useCallback(
     async (projectId: string) => {
@@ -497,6 +572,89 @@ export function App() {
     }
   };
 
+  const handleNavigateLocation = useCallback(
+    async (loc: LspLocation, fromFile: string, fromLine: number) => {
+      if (!activeProject) return;
+      if (loc.isExternal) {
+        setErrorBanner(`外部库位置: ${loc.filePath}:${loc.startLine}`);
+        return;
+      }
+      // Record origin position first if jumping from a different line/file
+      setNavHistory((prev) => {
+        const sliced = prev.slice(0, navIndex + 1);
+        const last = sliced[sliced.length - 1];
+        const withOrigin =
+          last && last.filePath === fromFile && last.line === fromLine
+            ? sliced
+            : [...sliced, { filePath: fromFile, line: fromLine, column: 1 }];
+        const targetEntry = {
+          filePath: loc.filePath,
+          line: loc.startLine,
+          column: loc.startColumn,
+        };
+        const next = [...withOrigin, targetEntry].slice(-50);
+        setNavIndex(next.length - 1);
+        return next;
+      });
+
+      if (loc.filePath === activeFile) {
+        triggerFocus(loc.startLine, loc.startColumn);
+      } else {
+        await loadFile(activeProject.id, loc.filePath, loc.startLine, loc.startColumn, false);
+      }
+    },
+    [activeProject, activeFile, navIndex, loadFile, triggerFocus]
+  );
+
+  const handleGoBack = useCallback(async () => {
+    if (!activeProject || navIndex <= 0) return;
+    const prevIdx = navIndex - 1;
+    const entry = navHistory[prevIdx];
+    setNavIndex(prevIdx);
+    if (entry.filePath === activeFile) {
+      triggerFocus(entry.line, entry.column);
+    } else {
+      await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
+    }
+  }, [activeProject, activeFile, navHistory, navIndex, loadFile, triggerFocus]);
+
+  const handleGoForward = useCallback(async () => {
+    if (!activeProject || navIndex >= navHistory.length - 1) return;
+    const nextIdx = navIndex + 1;
+    const entry = navHistory[nextIdx];
+    setNavIndex(nextIdx);
+    if (entry.filePath === activeFile) {
+      triggerFocus(entry.line, entry.column);
+    } else {
+      await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
+    }
+  }, [activeProject, activeFile, navHistory, navIndex, loadFile, triggerFocus]);
+
+  const handleFindReferences = useCallback(
+    async (filePath: string, line: number, column: number, symbolLabel: string) => {
+      if (!activeProject) return;
+      setRefsState({
+        open: true,
+        title: `引用: ${symbolLabel}`,
+        locations: [],
+        loading: true,
+      });
+      try {
+        const res = await api.lspReferences(activeProject.id, filePath, line, column);
+        setRefsState({
+          open: true,
+          title: `引用: ${symbolLabel}`,
+          locations: res.locations,
+          loading: false,
+        });
+      } catch (err) {
+        setRefsState((prev) => ({ ...prev, loading: false }));
+        setErrorBanner((err as Error).message);
+      }
+    },
+    [activeProject]
+  );
+
   const fileAnnotations = useMemo(
     () =>
       activeFile
@@ -583,6 +741,14 @@ export function App() {
               </button>
               <button
                 type="button"
+                className={`tab-btn ${leftTab === 'outline' ? 'active' : ''}`}
+                onClick={() => setLeftTab('outline')}
+              >
+                <ListTree size={14} />
+                大纲
+              </button>
+              <button
+                type="button"
                 className={`tab-btn ${leftTab === 'guide' ? 'active' : ''}`}
                 onClick={() => setLeftTab('guide')}
               >
@@ -595,7 +761,7 @@ export function App() {
                 onClick={() => setLeftTab('plan')}
               >
                 <ListOrdered size={14} />
-                阅读序列 ({plans.length})
+                序列 ({plans.length})
               </button>
               <button
                 type="button"
@@ -613,6 +779,14 @@ export function App() {
                   projectId={activeProject.id}
                   activeFile={activeFile}
                   onSelectFile={(fp) => void loadFile(activeProject.id, fp)}
+                />
+              )}
+              {leftTab === 'outline' && (
+                <OutlinePanel
+                  filePath={activeFile}
+                  symbols={outlineSymbols}
+                  loading={outlineLoading}
+                  onJumpToLine={(ln) => triggerFocus(ln)}
                 />
               )}
               {leftTab === 'guide' && (
@@ -651,30 +825,58 @@ export function App() {
             </div>
           </section>
 
-          {/* Center Pane: Monaco Code Viewer + Inline Virtual Annotations */}
+          {/* Center Pane: Monaco Code Viewer + Inline Virtual Annotations + References Tray */}
           <section className="pane">
-            <CodeViewer
-              projectId={activeProject.id}
-              filePath={activeFile}
-              content={fileContent}
-              annotations={fileAnnotations}
-              focusLine={focusLine}
-              annotating={annotating}
-              onSelectionChange={handleSelectionChange}
-              onAnnotateSelection={(sel) => void handleAnnotateSelection(sel)}
-              onAskSelection={(sel) => {
-                setSelection(sel);
-                const ta = document.querySelector<HTMLTextAreaElement>('.qa-composer textarea');
-                ta?.focus();
-              }}
-              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-              onPinAnnotation={async (payload) => {
-                await api.createAnnotation(activeProject.id, {
-                  ...payload,
-                  sourceType: 'from_qa',
-                });
-              }}
-            />
+            <div style={{ flex: 1, minHeight: 0 }}>
+              <CodeViewer
+                projectId={activeProject.id}
+                filePath={activeFile}
+                content={fileContent}
+                annotations={fileAnnotations}
+                focusTarget={focusTarget}
+                annotating={annotating}
+                canGoBack={navIndex > 0}
+                canGoForward={navIndex < navHistory.length - 1}
+                onGoBack={() => void handleGoBack()}
+                onGoForward={() => void handleGoForward()}
+                onNavigateLocation={(loc, fromF, fromL) =>
+                  void handleNavigateLocation(loc, fromF, fromL)
+                }
+                onFindReferences={(fp, ln, col, sym) =>
+                  void handleFindReferences(fp, ln, col, sym)
+                }
+                onNotify={(msg) => setErrorBanner(msg)}
+                onSelectionChange={handleSelectionChange}
+                onAnnotateSelection={(sel) => void handleAnnotateSelection(sel)}
+                onAskSelection={(sel) => {
+                  setSelection(sel);
+                  const ta = document.querySelector<HTMLTextAreaElement>('.qa-composer textarea');
+                  ta?.focus();
+                }}
+                onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+                onPinAnnotation={async (payload) => {
+                  await api.createAnnotation(activeProject.id, {
+                    ...payload,
+                    sourceType: 'from_qa',
+                  });
+                }}
+              />
+            </div>
+            {refsState.open && (
+              <ReferencesTray
+                title={refsState.title}
+                locations={refsState.locations}
+                loading={refsState.loading}
+                onSelectLocation={(loc) =>
+                  void handleNavigateLocation(
+                    loc,
+                    activeFile ?? loc.filePath,
+                    focusTarget?.line ?? 1
+                  )
+                }
+                onClose={() => setRefsState((prev) => ({ ...prev, open: false }))}
+              />
+            )}
           </section>
 
           {/* Right Pane: Selection Q&A + File Annotations */}
@@ -692,7 +894,7 @@ export function App() {
               onAsk={(q) => void handleAsk(q)}
               onCancelAsk={() => askAbortRef.current?.abort()}
               onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
-              onJumpToLine={(ln) => setFocusLine(ln)}
+              onJumpToLine={(ln) => triggerFocus(ln)}
               onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
             />
           </section>
