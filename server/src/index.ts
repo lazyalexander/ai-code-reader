@@ -1,0 +1,846 @@
+import { createHash } from 'node:crypto';
+import cors from 'cors';
+import express from 'express';
+import { z } from 'zod';
+import { buildExplainPrompt, buildGuideEnrichPrompt, buildTopicGuidePrompt, runAgyStream } from './agyRunner.js';
+import { ReaderDatabase, hashSnippet } from './db.js';
+import { eventBus } from './events.js';
+import { describeContext, listTree, readFileSlice, searchRepo, validateRange } from './fsReader.js';
+import { McpHttpRouter } from './mcpServer.js';
+import {
+  buildTopicMapSummary,
+  computeFileReadingOrder,
+  extractPyDepGraph,
+  type PyDepGraph,
+} from './pyAnalyzer.js';
+
+const PORT = Number(process.env.PORT || 3456);
+const HOST = process.env.HOST || '127.0.0.1';
+
+const db = new ReaderDatabase();
+const mcpRouter = new McpHttpRouter(db);
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '4mb' }));
+
+// --- Health ---
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    dbPath: db.dbPath,
+    port: PORT,
+  });
+});
+
+// --- Live Sync SSE (pushes MCP & REST mutations to Web UI) ---
+app.get('/api/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const projectFilter = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+  res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+
+  const unsubscribe = eventBus.subscribe((event) => {
+    if (projectFilter && event.projectId !== projectFilter) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  });
+
+  const keepAlive = setInterval(() => {
+    res.write(': ping\n\n');
+  }, 20000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsubscribe();
+  });
+});
+
+// --- Projects & Repository Browsing ---
+app.get('/api/projects', (_req, res) => {
+  res.json({ projects: db.listProjects() });
+});
+
+app.post('/api/projects', (req, res) => {
+  const schema = z.object({
+    rootPath: z.string().min(1),
+    name: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  try {
+    // Verify directory exists and is readable
+    listTree(parsed.data.rootPath, '', 1);
+    const project = db.upsertProject(parsed.data.rootPath, parsed.data.name);
+    res.json({
+      project,
+      context: db.getReaderContext(project.id),
+      plans: db.listReadingPlans(project.id),
+      fileGuides: db.listFileGuides(project.id),
+      annotations: db.listAnnotations(project.id),
+      qaMessages: db.listQaMessages(project.id),
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({
+    project,
+    context: db.getReaderContext(project.id),
+    plans: db.listReadingPlans(project.id),
+    fileGuides: db.listFileGuides(project.id),
+    annotations: db.listAnnotations(project.id),
+    qaMessages: db.listQaMessages(project.id),
+  });
+});
+
+app.post('/api/projects/:id/context', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const schema = z.object({
+    activeFile: z.string().nullable().optional(),
+    startLine: z.number().int().positive().nullable().optional(),
+    endLine: z.number().int().positive().nullable().optional(),
+    selectedText: z.string().nullable().optional(),
+    symbolName: z.string().nullable().optional(),
+    activeStepId: z.string().nullable().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  const context = db.updateReaderContext(project.id, parsed.data);
+  eventBus.emit({ type: 'context_updated', projectId: project.id, context });
+  res.json({ context });
+});
+
+app.get('/api/projects/:id/tree', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const dir = typeof req.query.dir === 'string' ? req.query.dir : '';
+  const depth = Math.min(4, Math.max(1, Number(req.query.depth || 2)));
+  try {
+    const entries = listTree(project.rootPath, dir, depth);
+    res.json({ entries });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/file', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+  if (!relPath) {
+    res.status(400).json({ error: 'Missing query parameter: path' });
+    return;
+  }
+  const startLine = req.query.startLine ? Number(req.query.startLine) : undefined;
+  const endLine = req.query.endLine ? Number(req.query.endLine) : undefined;
+  try {
+    const file = readFileSlice(project.rootPath, relPath, startLine, endLine);
+    const annotations = db.listAnnotations(project.id, relPath);
+    res.json({ file, annotations });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/search', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const q = typeof req.query.q === 'string' ? req.query.q : '';
+  const matches = searchRepo(project.rootPath, q);
+  res.json({ matches });
+});
+
+// --- Plans & Steps ---
+app.get('/api/projects/:id/plans', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ plans: db.listReadingPlans(project.id) });
+});
+
+app.patch('/api/steps/:stepId', (req, res) => {
+  const schema = z.object({
+    status: z.enum(['unread', 'reading', 'done', 'question']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const updated = db.updateStepStatus(req.params.stepId, parsed.data.status);
+  if (!updated) {
+    res.status(404).json({ error: 'Step not found' });
+    return;
+  }
+  eventBus.emit({ type: 'step_updated', projectId: updated.projectId, step: updated });
+  res.json({ step: updated });
+});
+
+app.get('/api/plans/:planId/export', (req, res) => {
+  const md = db.exportPlanMarkdown(req.params.planId);
+  if (!md) {
+    res.status(404).json({ error: 'Plan not found' });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.send(md);
+});
+
+// --- Annotations ---
+app.get('/api/projects/:id/annotations', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const filePath = typeof req.query.filePath === 'string' ? req.query.filePath : undefined;
+  res.json({ annotations: db.listAnnotations(project.id, filePath) });
+});
+
+app.post('/api/projects/:id/annotations', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const schema = z.object({
+    id: z.string().optional(),
+    filePath: z.string().min(1),
+    symbolName: z.string().nullable().optional(),
+    startLine: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    codeSnippet: z.string().optional(),
+    title: z.string().min(1),
+    contentMd: z.string().min(1),
+    sourceType: z.enum(['ai_generated', 'from_qa', 'user_note']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  const check = validateRange(
+    project.rootPath,
+    parsed.data.filePath,
+    parsed.data.startLine,
+    parsed.data.endLine
+  );
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  parsed.data.filePath = check.path;
+
+  let snippet = parsed.data.codeSnippet ?? '';
+  if (!snippet) {
+    try {
+      snippet = readFileSlice(
+        project.rootPath,
+        parsed.data.filePath,
+        parsed.data.startLine,
+        parsed.data.endLine
+      ).content;
+    } catch {
+      snippet = '';
+    }
+  }
+
+  const annotation = db.upsertAnnotation({
+    ...parsed.data,
+    projectId: project.id,
+    codeSnippet: snippet,
+    codeHash: hashSnippet(
+      snippet || `${parsed.data.filePath}:${parsed.data.startLine}-${parsed.data.endLine}`
+    ),
+  });
+  eventBus.emit({ type: 'annotation_upserted', projectId: project.id, annotation });
+  res.json({ annotation });
+});
+
+app.delete('/api/annotations/:id', (req, res) => {
+  const result = db.deleteAnnotation(req.params.id);
+  if (!result.deleted) {
+    res.status(404).json({ error: 'Annotation not found' });
+    return;
+  }
+  if (result.projectId) {
+    eventBus.emit({
+      type: 'annotation_deleted',
+      projectId: result.projectId,
+      annotationId: req.params.id,
+    });
+  }
+  res.json({ deleted: true });
+});
+
+// --- agy CLI Streaming Endpoint (Plan / Annotate / Q&A) ---
+app.post('/api/projects/:id/ask', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    action: z.enum(['plan', 'annotate', 'qa']).default('qa'),
+    prompt: z.string().default(''),
+    model: z.string().optional(),
+    continueSession: z.boolean().optional(),
+    contextOverride: z
+      .object({
+        activeFile: z.string().nullable().optional(),
+        startLine: z.number().int().positive().nullable().optional(),
+        endLine: z.number().int().positive().nullable().optional(),
+        selectedText: z.string().nullable().optional(),
+        symbolName: z.string().nullable().optional(),
+      })
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  if (parsed.data.contextOverride) {
+    const updatedCtx = db.updateReaderContext(project.id, parsed.data.contextOverride);
+    eventBus.emit({ type: 'context_updated', projectId: project.id, context: updatedCtx });
+  }
+
+  const context = db.getReaderContext(project.id);
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendSse = (payload: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  const runner = runAgyStream(
+    db,
+    {
+      project,
+      context,
+      action: parsed.data.action,
+      prompt: parsed.data.prompt,
+      model: parsed.data.model,
+      continueSession: parsed.data.continueSession,
+    },
+    (ev) => sendSse(ev)
+  );
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      runner.cancel();
+    }
+  });
+
+  try {
+    const { fullText } = await runner.done;
+    if (parsed.data.action === 'qa' && parsed.data.prompt.trim()) {
+      const qa = db.addQaMessage({
+        projectId: project.id,
+        filePath: context?.activeFile ?? null,
+        startLine: context?.startLine ?? null,
+        endLine: context?.endLine ?? null,
+        question: parsed.data.prompt,
+        answerMd: fullText,
+      });
+      eventBus.emit({ type: 'qa_added', projectId: project.id, qa });
+    }
+  } catch (err) {
+    sendSse({ type: 'error', message: (err as Error).message });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// --- Selection Explain (isolated agy conversation + cache) ---
+const EXPLAIN_PRESETS: Record<string, { label: string; instruction: string }> = {
+  explain: {
+    label: '解释这段代码',
+    instruction:
+      '逐步解释这段代码做了什么：控制流、关键变量与数据结构、边界情况。先用一两句话概括，再展开。',
+  },
+  why: {
+    label: '为什么这样写',
+    instruction: '说明这段代码为什么这样设计：要解决的问题、可能的替代方案与取舍、容易踩的坑。',
+  },
+  callers: {
+    label: '谁调用它',
+    instruction:
+      '用搜索工具在仓库中核实：谁调用了这段代码（或其所在函数）、在什么时机/条件下被调用，并列出 文件:行号。',
+  },
+  dataflow: {
+    label: '数据怎么流动',
+    instruction:
+      '说明这段代码的输入来自哪里、输出流向哪里，以及关键数据结构在其中如何变化。必要时查看相关文件核实。',
+  },
+  custom: { label: '', instruction: '' },
+};
+
+app.post('/api/projects/:id/explain', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    filePath: z.string().min(1),
+    startLine: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    preset: z.enum(['explain', 'why', 'callers', 'dataflow', 'custom']).default('explain'),
+    question: z.string().optional(),
+    model: z.string().optional(),
+    noCache: z.boolean().optional(),
+    history: z.array(z.object({ q: z.string(), a: z.string() })).max(3).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const body = parsed.data;
+
+  if (body.preset === 'custom' && !body.question?.trim()) {
+    res.status(400).json({ error: 'custom preset requires a question' });
+    return;
+  }
+
+  const check = validateRange(project.rootPath, body.filePath, body.startLine, body.endLine);
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  if (body.endLine - body.startLine + 1 > 400) {
+    res.status(400).json({ error: '选区过大（超过 400 行），请缩小范围后再解释' });
+    return;
+  }
+
+  let slice;
+  let fullFile;
+  try {
+    slice = readFileSlice(project.rootPath, check.path, body.startLine, body.endLine);
+    fullFile = readFileSlice(project.rootPath, check.path);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+    return;
+  }
+
+  const preset = EXPLAIN_PRESETS[body.preset];
+  const questionText = body.question?.trim() || undefined;
+  const label = body.preset === 'custom' ? questionText! : preset.label;
+  const history = body.history && body.history.length ? body.history : undefined;
+  const model = body.model || 'gemini-4-hydrogen-low';
+
+  const cacheKey = createHash('sha256')
+    .update(
+      JSON.stringify([
+        project.id,
+        check.path,
+        body.startLine,
+        body.endLine,
+        createHash('sha256').update(slice.content).digest('hex'),
+        body.preset,
+        questionText ?? '',
+        model,
+      ])
+    )
+    .digest('hex');
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const sendSse = (payload: unknown) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  if (!history && !body.noCache) {
+    const cached = db.getExplainCache(cacheKey);
+    if (cached) {
+      sendSse({ type: 'result', response: cached, cached: true });
+      res.end();
+      return;
+    }
+  }
+
+  const startPad = String(body.endLine).length;
+  const numberedCode = slice.content
+    .split('\n')
+    .map((l, i) => `${String(body.startLine + i).padStart(startPad, ' ')} | ${l}`)
+    .join('\n');
+  const ctx = describeContext(fullFile.content, body.startLine, body.endLine, check.path);
+
+  const rawPrompt = buildExplainPrompt({
+    project,
+    filePath: check.path,
+    startLine: body.startLine,
+    endLine: body.endLine,
+    numberedCode,
+    scope: ctx.scope,
+    imports: ctx.imports,
+    instruction: preset.instruction,
+    question: questionText,
+    history,
+  });
+
+  const runner = runAgyStream(
+    db,
+    {
+      project,
+      context: null,
+      action: 'qa',
+      prompt: label,
+      rawPrompt,
+      isolated: true,
+      model,
+    },
+    (ev) => sendSse(ev)
+  );
+
+  res.on('close', () => {
+    if (!res.writableEnded) runner.cancel();
+  });
+
+  try {
+    const { fullText } = await runner.done;
+    if (fullText.trim()) {
+      if (!history) db.putExplainCache(cacheKey, fullText);
+      const qa = db.addQaMessage({
+        projectId: project.id,
+        filePath: check.path,
+        startLine: body.startLine,
+        endLine: body.endLine,
+        question: label,
+        answerMd: fullText,
+      });
+      eventBus.emit({ type: 'qa_added', projectId: project.id, qa });
+    }
+  } catch (err) {
+    sendSse({ type: 'error', message: (err as Error).message });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+// --- File-Level Reading Guides (Python AST Dependency Graph) ---
+app.get('/api/projects/:id/file-guides', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const guides = db.listFileGuides(project.id);
+  const cached = db.getDepGraphCache(project.id);
+  let suggestedEntries: string[] = [];
+  if (cached) {
+    try {
+      const graph = JSON.parse(cached.graphJson) as PyDepGraph;
+      suggestedEntries = computeFileReadingOrder(graph, { limit: 5 }).suggestedEntries;
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+  res.json({
+    fileGuides: guides,
+    suggestedEntries,
+    graphCachedAt: cached?.updatedAt ?? null,
+  });
+});
+
+app.post('/api/projects/:id/file-guides/compute', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    mode: z.enum(['top_down', 'bottom_up']).default('top_down'),
+    entryFile: z.string().optional(),
+    scopePrefix: z.string().optional(),
+    limit: z.number().int().min(5).max(80).default(30),
+    refresh: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const { mode, entryFile, scopePrefix, limit, refresh } = parsed.data;
+
+  try {
+    let graph: PyDepGraph | null = null;
+    if (!refresh) {
+      const cached = db.getDepGraphCache(project.id);
+      if (cached) {
+        graph = JSON.parse(cached.graphJson) as PyDepGraph;
+      }
+    }
+    if (!graph) {
+      graph = await extractPyDepGraph(project.rootPath, false);
+      db.putDepGraphCache(project.id, JSON.stringify(graph));
+    }
+
+    const computed = computeFileReadingOrder(graph, {
+      mode,
+      entryFile,
+      scopePrefix,
+      limit,
+    });
+
+    const modeName = mode === 'bottom_up' ? '自底向上' : '自顶向下';
+    const scopeLabel = entryFile?.trim() || scopePrefix?.trim() || project.name;
+    const title = `${modeName} · ${scopeLabel}`;
+
+    const guide = db.saveFileGuide({
+      projectId: project.id,
+      title,
+      mode,
+      entryFile: entryFile?.trim() || null,
+      scopePrefix: scopePrefix?.trim() || null,
+      stats: computed.stats,
+      items: computed.items,
+    });
+
+    eventBus.emit({ type: 'guide_saved', projectId: project.id, guide });
+    res.json({
+      guide,
+      suggestedEntries: computed.suggestedEntries,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.patch('/api/guide-items/:itemId', (req, res) => {
+  const schema = z.object({
+    status: z.enum(['unread', 'reading', 'done', 'question']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const updated = db.updateGuideItemStatus(req.params.itemId, parsed.data.status);
+  if (!updated) {
+    res.status(404).json({ error: 'Guide item not found' });
+    return;
+  }
+  eventBus.emit({ type: 'guide_item_updated', projectId: updated.projectId, item: updated });
+  res.json({ item: updated });
+});
+
+app.post('/api/file-guides/:guideId/enrich', async (req, res) => {
+  const guide = db.getFileGuide(req.params.guideId);
+  if (!guide) {
+    res.status(404).json({ error: 'FileGuide not found' });
+    return;
+  }
+  const project = db.getProject(guide.projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    model: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  const model = parsed.success && parsed.data.model ? parsed.data.model : 'gemini-4-hydrogen-medium';
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const sendSse = (payload: unknown) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const rawPrompt = buildGuideEnrichPrompt({
+    project,
+    guideId: guide.id,
+    mode: guide.mode,
+    entryFile: guide.entryFile,
+    items: guide.items.slice(0, 25),
+  });
+
+  const runner = runAgyStream(
+    db,
+    {
+      project,
+      context: null,
+      action: 'plan',
+      prompt: 'enrich_file_guide',
+      rawPrompt,
+      isolated: true,
+      model,
+    },
+    (ev) => sendSse(ev)
+  );
+
+  res.on('close', () => {
+    if (!res.writableEnded) runner.cancel();
+  });
+
+  try {
+    await runner.done;
+  } catch (err) {
+    sendSse({ type: 'error', message: (err as Error).message });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+
+  const schema = z.object({
+    topic: z.string().min(1),
+    mode: z.enum(['top_down', 'bottom_up']).default('top_down'),
+    scopePrefix: z.string().optional(),
+    model: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  const { topic, mode, scopePrefix } = parsed.data;
+  const model = parsed.data.model || 'gemini-4-hydrogen-medium';
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const sendSse = (payload: unknown) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  let closed = false;
+  let cancelRunner: (() => void) | null = null;
+  res.on('close', () => {
+    closed = true;
+    if (!res.writableEnded) cancelRunner?.();
+  });
+
+  try {
+    let graph: PyDepGraph;
+    const cached = db.getDepGraphCache(project.id);
+    if (cached) {
+      graph = JSON.parse(cached.graphJson) as PyDepGraph;
+    } else {
+      sendSse({ type: 'step', stepType: 'ast_scan', state: 'ACTIVE' });
+      graph = await extractPyDepGraph(project.rootPath, false);
+      db.putDepGraphCache(project.id, JSON.stringify(graph));
+    }
+    if (closed) return;
+
+    const { summaryText } = buildTopicMapSummary(graph, topic, scopePrefix);
+    const rawPrompt = buildTopicGuidePrompt({
+      project,
+      topic,
+      mode,
+      scopePrefix,
+      mapSummary: summaryText,
+    });
+
+    const runner = runAgyStream(
+      db,
+      {
+        project,
+        context: null,
+        action: 'plan',
+        prompt: `topic_file_guide: ${topic}`,
+        rawPrompt,
+        isolated: true,
+        model,
+      },
+      (ev) => sendSse(ev)
+    );
+    cancelRunner = runner.cancel;
+
+    await runner.done;
+  } catch (err) {
+    sendSse({ type: 'error', message: (err as Error).message });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+// --- Streamable HTTP MCP Endpoint ---
+app.all('/mcp', async (req, res) => {
+  try {
+    await mcpRouter.handleRequest(req, res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        error: { code: -32603, message: (err as Error).message },
+        id: null,
+      });
+    }
+  }
+});
+
+const server = app.listen(PORT, HOST, () => {
+  console.log(`[ai-code-reader] Server listening at http://${HOST}:${PORT}`);
+  console.log(`[ai-code-reader] MCP endpoint: http://${HOST}:${PORT}/mcp`);
+  console.log(`[ai-code-reader] SQLite DB: ${db.dbPath}`);
+});
+
+async function shutdown() {
+  await mcpRouter.closeAll();
+  db.close();
+  server.close(() => process.exit(0));
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

@@ -1,0 +1,161 @@
+export type StepStatus = 'unread' | 'reading' | 'done' | 'question';
+
+export type AnnotationSource = 'ai_generated' | 'from_qa' | 'user_note';
+
+export interface Project {
+  id: string;
+  name: string;
+  rootPath: string;
+  agyConversationId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReaderContext {
+  projectId: string;
+  activeFile: string | null;
+  startLine: number | null;
+  endLine: number | null;
+  selectedText: string | null;
+  symbolName: string | null;
+  activeStepId: string | null;
+  updatedAt: string;
+}
+
+export interface PlanStep {
+  id: string;
+  planId: string;
+  stepOrder: number;
+  filePath: string;
+  symbolName: string | null;
+  startLine: number | null;
+  endLine: number | null;
+  reason: string;
+  status: StepStatus;
+  updatedAt: string;
+}
+
+export interface ReadingPlan {
+  id: string;
+  projectId: string;
+  title: string;
+  topic: string;
+  goal: string;
+  createdAt: string;
+  updatedAt: string;
+  steps: PlanStep[];
+}
+
+export interface Annotation {
+  id: string;
+  projectId: string;
+  filePath: string;
+  symbolName: string | null;
+  startLine: number;
+  endLine: number;
+  codeSnippet: string;
+  codeHash: string;
+  title: string;
+  contentMd: string;
+  sourceType: AnnotationSource;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QaMessage {
+  id: string;
+  projectId: string;
+  filePath: string | null;
+  startLine: number | null;
+  endLine: number | null;
+  question: string;
+  answerMd: string;
+  promotedAnnotationId: string | null;
+  createdAt: string;
+}
+
+export interface TreeEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'dir';
+  children?: TreeEntry[];
+}
+
+export interface SearchMatch {
+  filePath: string;
+  line: number;
+  text: string;
+}
+
+export interface PySymbolInfo {
+  name: string;
+  kind: 'class' | 'def';
+  line: number;
+}
+
+export type GuideMode = 'top_down' | 'bottom_up';
+
+export interface FileGuideItem {
+  id: string;
+  guideId: string;
+  orderIndex: number;
+  filePath: string;
+  layer: number;
+  inDegree: number;
+  outDegree: number;
+  lineCount: number;
+  symbols: PySymbolInfo[];
+  importedBySample: string[];
+  importsSample: string[];
+  reason: string;
+  aiReason: string | null;
+  status: StepStatus;
+  updatedAt: string;
+}
+
+export interface FileGuide {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: GuideMode;
+  entryFile: string | null;
+  scopePrefix: string | null;
+  stats: {
+    totalPyFiles: number;
+    scopedFiles: number;
+    edgeCount: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+  items: FileGuideItem[];
+}
+
+export interface ProjectBundle {
+  project: Project;
+  context: ReaderContext | null;
+  plans: ReadingPlan[];
+  fileGuides: FileGuide[];
+  annotations: Annotation[];
+  qaMessages: QaMessage[];
+}
+
+export interface AgyStreamEvent {
+  type: 'init' | 'delta' | 'step' | 'result' | 'error';
+  conversationId?: string;
+  text?: string;
+  stepType?: string;
+  state?: string;
+  response?: string;
+  message?: string;
+}
+
+export type ServerLiveEvent =
+  | { type: 'connected' }
+  | { type: 'context_updated'; projectId: string; context: ReaderContext }
+  | { type: 'plan_saved'; projectId: string; plan: ReadingPlan }
+  | { type: 'step_updated'; projectId: string; step: PlanStep }
+  | { type: 'annotation_upserted'; projectId: string; annotation: Annotation }
+  | { type: 'annotation_deleted'; projectId: string; annotationId: string }
+  | { type: 'qa_added'; projectId: string; qa: QaMessage }
+  | { type: 'guide_saved'; projectId: string; guide: FileGuide }
+  | { type: 'guide_item_updated'; projectId: string; item: FileGuideItem };

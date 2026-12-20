@@ -1,0 +1,954 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  Annotation,
+  AnnotationSource,
+  FileGuide,
+  FileGuideItem,
+  GuideMode,
+  PlanStep,
+  Project,
+  PySymbolInfo,
+  QaMessage,
+  ReaderContext,
+  ReadingPlan,
+  StepStatus,
+} from './types.js';
+
+export function hashSnippet(snippet: string): string {
+  const normalized = snippet.replace(/\r\n/g, '\n').trim();
+  return createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function defaultDbPath(): string {
+  const baseDir = path.join(os.homedir(), '.codereader');
+  fs.mkdirSync(baseDir, { recursive: true });
+  return path.join(baseDir, 'study.db');
+}
+
+export class ReaderDatabase {
+  private db: DatabaseSync;
+  readonly dbPath: string;
+
+  constructor(dbPath = process.env.CODEREADER_DB_PATH || defaultDbPath()) {
+    this.dbPath = dbPath;
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+    `);
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        agy_conversation_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS reader_state (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        active_file TEXT,
+        start_line INTEGER,
+        end_line INTEGER,
+        selected_text TEXT,
+        symbol_name TEXT,
+        active_step_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS reading_plans (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS plan_steps (
+        id TEXT PRIMARY KEY,
+        plan_id TEXT NOT NULL REFERENCES reading_plans(id) ON DELETE CASCADE,
+        step_order INTEGER NOT NULL,
+        file_path TEXT NOT NULL,
+        symbol_name TEXT,
+        start_line INTEGER,
+        end_line INTEGER,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'unread',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS annotations (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        file_path TEXT NOT NULL,
+        symbol_name TEXT,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        code_snippet TEXT NOT NULL DEFAULT '',
+        code_hash TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'ai_generated',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_annotations_project_file
+        ON annotations(project_id, file_path);
+
+      CREATE TABLE IF NOT EXISTS explain_cache (
+        key TEXT PRIMARY KEY,
+        answer_md TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dep_graph_cache (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        graph_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS file_guides (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        entry_file TEXT,
+        scope_prefix TEXT,
+        stats_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS file_guide_items (
+        id TEXT PRIMARY KEY,
+        guide_id TEXT NOT NULL REFERENCES file_guides(id) ON DELETE CASCADE,
+        order_index INTEGER NOT NULL,
+        file_path TEXT NOT NULL,
+        layer INTEGER NOT NULL,
+        in_degree INTEGER NOT NULL,
+        out_degree INTEGER NOT NULL,
+        line_count INTEGER NOT NULL,
+        symbols_json TEXT NOT NULL,
+        imported_by_json TEXT NOT NULL,
+        imports_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        ai_reason TEXT,
+        status TEXT NOT NULL DEFAULT 'unread',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS qa_messages (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        file_path TEXT,
+        start_line INTEGER,
+        end_line INTEGER,
+        question TEXT NOT NULL,
+        answer_md TEXT NOT NULL,
+        promoted_annotation_id TEXT,
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // --- Projects ---
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare('SELECT * FROM projects ORDER BY updated_at DESC')
+      .all() as Record<string, unknown>[];
+    return rows.map(mapProject);
+  }
+
+  getProject(id: string): Project | null {
+    const row = this.db
+      .prepare('SELECT * FROM projects WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapProject(row) : null;
+  }
+
+  getProjectByRootPath(rootPath: string): Project | null {
+    const resolved = path.resolve(rootPath);
+    const row = this.db
+      .prepare('SELECT * FROM projects WHERE root_path = ?')
+      .get(resolved) as Record<string, unknown> | undefined;
+    return row ? mapProject(row) : null;
+  }
+
+  upsertProject(rootPath: string, name?: string): Project {
+    const resolved = path.resolve(rootPath);
+    const existing = this.getProjectByRootPath(resolved);
+    const now = nowIso();
+    if (existing) {
+      this.db
+        .prepare('UPDATE projects SET name = ?, updated_at = ? WHERE id = ?')
+        .run(name || existing.name, now, existing.id);
+      return this.getProject(existing.id)!;
+    }
+
+    const id = randomUUID();
+    const projectName = name || path.basename(resolved);
+    this.db
+      .prepare(
+        'INSERT INTO projects (id, name, root_path, agy_conversation_id, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)'
+      )
+      .run(id, projectName, resolved, now, now);
+
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO reader_state (project_id, updated_at) VALUES (?, ?)'
+      )
+      .run(id, now);
+
+    return this.getProject(id)!;
+  }
+
+  setProjectConversationId(projectId: string, conversationId: string): void {
+    this.db
+      .prepare('UPDATE projects SET agy_conversation_id = ?, updated_at = ? WHERE id = ?')
+      .run(conversationId, nowIso(), projectId);
+  }
+
+  // --- Reader Context ---
+
+  getReaderContext(projectId: string): ReaderContext | null {
+    const row = this.db
+      .prepare('SELECT * FROM reader_state WHERE project_id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? mapReaderContext(row) : null;
+  }
+
+  updateReaderContext(
+    projectId: string,
+    patch: Partial<Omit<ReaderContext, 'projectId' | 'updatedAt'>>
+  ): ReaderContext {
+    const now = nowIso();
+    const current = this.getReaderContext(projectId);
+    const merged = {
+      activeFile: patch.activeFile !== undefined ? patch.activeFile : current?.activeFile ?? null,
+      startLine: patch.startLine !== undefined ? patch.startLine : current?.startLine ?? null,
+      endLine: patch.endLine !== undefined ? patch.endLine : current?.endLine ?? null,
+      selectedText: patch.selectedText !== undefined ? patch.selectedText : current?.selectedText ?? null,
+      symbolName: patch.symbolName !== undefined ? patch.symbolName : current?.symbolName ?? null,
+      activeStepId: patch.activeStepId !== undefined ? patch.activeStepId : current?.activeStepId ?? null,
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO reader_state (project_id, active_file, start_line, end_line, selected_text, symbol_name, active_step_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           active_file = excluded.active_file,
+           start_line = excluded.start_line,
+           end_line = excluded.end_line,
+           selected_text = excluded.selected_text,
+           symbol_name = excluded.symbol_name,
+           active_step_id = excluded.active_step_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        projectId,
+        merged.activeFile,
+        merged.startLine,
+        merged.endLine,
+        merged.selectedText,
+        merged.symbolName,
+        merged.activeStepId,
+        now
+      );
+
+    return this.getReaderContext(projectId)!;
+  }
+
+  getLatestActiveContext(): { project: Project; context: ReaderContext | null } | null {
+    const row = this.db
+      .prepare(
+        `SELECT p.* FROM projects p
+         LEFT JOIN reader_state r ON p.id = r.project_id
+         ORDER BY COALESCE(r.updated_at, p.updated_at) DESC
+         LIMIT 1`
+      )
+      .get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const project = mapProject(row);
+    return { project, context: this.getReaderContext(project.id) };
+  }
+
+  // --- Reading Plans & Steps ---
+
+  listReadingPlans(projectId: string): ReadingPlan[] {
+    const planRows = this.db
+      .prepare('SELECT * FROM reading_plans WHERE project_id = ? ORDER BY updated_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return planRows.map((row) => this.hydratePlan(row));
+  }
+
+  getReadingPlan(planId: string): ReadingPlan | null {
+    const row = this.db
+      .prepare('SELECT * FROM reading_plans WHERE id = ?')
+      .get(planId) as Record<string, unknown> | undefined;
+    return row ? this.hydratePlan(row) : null;
+  }
+
+  private hydratePlan(row: Record<string, unknown>): ReadingPlan {
+    const planId = String(row.id);
+    const stepRows = this.db
+      .prepare('SELECT * FROM plan_steps WHERE plan_id = ? ORDER BY step_order ASC')
+      .all(planId) as Record<string, unknown>[];
+    return {
+      id: planId,
+      projectId: String(row.project_id),
+      title: String(row.title),
+      topic: String(row.topic),
+      goal: String(row.goal),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      steps: stepRows.map(mapPlanStep),
+    };
+  }
+
+  saveReadingPlan(input: {
+    projectId: string;
+    planId?: string;
+    title: string;
+    topic: string;
+    goal: string;
+    steps: Array<{
+      filePath: string;
+      symbolName?: string | null;
+      startLine?: number | null;
+      endLine?: number | null;
+      reason: string;
+      status?: StepStatus;
+    }>;
+  }): ReadingPlan {
+    const now = nowIso();
+    const planId = input.planId || randomUUID();
+
+    this.db.exec('BEGIN');
+    try {
+      const existing = this.db
+        .prepare('SELECT id FROM reading_plans WHERE id = ?')
+        .get(planId);
+      if (existing) {
+        this.db
+          .prepare(
+            'UPDATE reading_plans SET title = ?, topic = ?, goal = ?, updated_at = ? WHERE id = ?'
+          )
+          .run(input.title, input.topic, input.goal, now, planId);
+        this.db.prepare('DELETE FROM plan_steps WHERE plan_id = ?').run(planId);
+      } else {
+        this.db
+          .prepare(
+            'INSERT INTO reading_plans (id, project_id, title, topic, goal, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(planId, input.projectId, input.title, input.topic, input.goal, now, now);
+      }
+
+      const insertStep = this.db.prepare(
+        `INSERT INTO plan_steps (id, plan_id, step_order, file_path, symbol_name, start_line, end_line, reason, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      input.steps.forEach((s, idx) => {
+        insertStep.run(
+          randomUUID(),
+          planId,
+          idx + 1,
+          s.filePath,
+          s.symbolName ?? null,
+          s.startLine ?? null,
+          s.endLine ?? null,
+          s.reason,
+          s.status ?? 'unread',
+          now
+        );
+      });
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return this.getReadingPlan(planId)!;
+  }
+
+  getPlanStep(stepId: string): (PlanStep & { projectId: string }) | null {
+    const row = this.db
+      .prepare(
+        `SELECT ps.*, rp.project_id
+         FROM plan_steps ps
+         JOIN reading_plans rp ON ps.plan_id = rp.id
+         WHERE ps.id = ?`
+      )
+      .get(stepId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return { ...mapPlanStep(row), projectId: String(row.project_id) };
+  }
+
+  updateStepStatus(stepId: string, status: StepStatus): (PlanStep & { projectId: string }) | null {
+    const now = nowIso();
+    const res = this.db
+      .prepare('UPDATE plan_steps SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, now, stepId);
+    if (res.changes === 0) return null;
+    return this.getPlanStep(stepId);
+  }
+
+  // --- Annotations ---
+
+  listAnnotations(projectId: string, filePath?: string): Annotation[] {
+    if (filePath) {
+      const rows = this.db
+        .prepare(
+          'SELECT * FROM annotations WHERE project_id = ? AND file_path = ? ORDER BY start_line ASC'
+        )
+        .all(projectId, filePath) as Record<string, unknown>[];
+      return rows.map(mapAnnotation);
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM annotations WHERE project_id = ? ORDER BY file_path ASC, start_line ASC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapAnnotation);
+  }
+
+  getAnnotation(id: string): Annotation | null {
+    const row = this.db
+      .prepare('SELECT * FROM annotations WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapAnnotation(row) : null;
+  }
+
+  upsertAnnotation(input: {
+    id?: string;
+    projectId: string;
+    filePath: string;
+    symbolName?: string | null;
+    startLine: number;
+    endLine: number;
+    codeSnippet?: string;
+    codeHash?: string;
+    title: string;
+    contentMd: string;
+    sourceType?: AnnotationSource;
+  }): Annotation {
+    const now = nowIso();
+    const snippet = input.codeSnippet ?? '';
+    const codeHash = input.codeHash || hashSnippet(snippet || `${input.filePath}:${input.startLine}-${input.endLine}`);
+
+    if (input.id) {
+      const existing = this.getAnnotation(input.id);
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE annotations
+             SET file_path = ?, symbol_name = ?, start_line = ?, end_line = ?,
+                 code_snippet = ?, code_hash = ?, title = ?, content_md = ?,
+                 source_type = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            input.filePath,
+            input.symbolName ?? null,
+            input.startLine,
+            input.endLine,
+            snippet,
+            codeHash,
+            input.title,
+            input.contentMd,
+            input.sourceType ?? existing.sourceType,
+            now,
+            input.id
+          );
+        return this.getAnnotation(input.id)!;
+      }
+    }
+
+    const id = input.id || randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO annotations (
+           id, project_id, file_path, symbol_name, start_line, end_line,
+           code_snippet, code_hash, title, content_md, source_type, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.filePath,
+        input.symbolName ?? null,
+        input.startLine,
+        input.endLine,
+        snippet,
+        codeHash,
+        input.title,
+        input.contentMd,
+        input.sourceType ?? 'ai_generated',
+        now,
+        now
+      );
+
+    return this.getAnnotation(id)!;
+  }
+
+  deleteAnnotation(id: string): { deleted: boolean; projectId?: string } {
+    const existing = this.getAnnotation(id);
+    if (!existing) return { deleted: false };
+    this.db.prepare('DELETE FROM annotations WHERE id = ?').run(id);
+    return { deleted: true, projectId: existing.projectId };
+  }
+
+  // --- QA Messages ---
+
+  addQaMessage(input: {
+    projectId: string;
+    filePath?: string | null;
+    startLine?: number | null;
+    endLine?: number | null;
+    question: string;
+    answerMd: string;
+    promotedAnnotationId?: string | null;
+  }): QaMessage {
+    const id = randomUUID();
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO qa_messages (
+           id, project_id, file_path, start_line, end_line, question, answer_md, promoted_annotation_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.filePath ?? null,
+        input.startLine ?? null,
+        input.endLine ?? null,
+        input.question,
+        input.answerMd,
+        input.promotedAnnotationId ?? null,
+        now
+      );
+    const row = this.db
+      .prepare('SELECT * FROM qa_messages WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return mapQaMessage(row);
+  }
+
+  listQaMessages(projectId: string, limit = 50): QaMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM qa_messages WHERE project_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(projectId, limit) as Record<string, unknown>[];
+    return rows.map(mapQaMessage);
+  }
+
+  // --- Dep Graph Cache & File Guides ---
+
+  getDepGraphCache(projectId: string): { graphJson: string; updatedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT graph_json, updated_at FROM dep_graph_cache WHERE project_id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return { graphJson: String(row.graph_json), updatedAt: String(row.updated_at) };
+  }
+
+  putDepGraphCache(projectId: string, graphJson: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO dep_graph_cache (project_id, graph_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET graph_json = excluded.graph_json, updated_at = excluded.updated_at`
+      )
+      .run(projectId, graphJson, nowIso());
+  }
+
+  listFileGuides(projectId: string): FileGuide[] {
+    const rows = this.db
+      .prepare('SELECT * FROM file_guides WHERE project_id = ? ORDER BY updated_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateGuide(r));
+  }
+
+  getFileGuide(guideId: string): FileGuide | null {
+    const row = this.db
+      .prepare('SELECT * FROM file_guides WHERE id = ?')
+      .get(guideId) as Record<string, unknown> | undefined;
+    return row ? this.hydrateGuide(row) : null;
+  }
+
+  private hydrateGuide(row: Record<string, unknown>): FileGuide {
+    const guideId = String(row.id);
+    const items = (
+      this.db
+        .prepare('SELECT * FROM file_guide_items WHERE guide_id = ? ORDER BY order_index ASC')
+        .all(guideId) as Record<string, unknown>[]
+    ).map(mapGuideItem);
+
+    return {
+      id: guideId,
+      projectId: String(row.project_id),
+      title: String(row.title),
+      mode: String(row.mode) as GuideMode,
+      entryFile: row.entry_file ? String(row.entry_file) : null,
+      scopePrefix: row.scope_prefix ? String(row.scope_prefix) : null,
+      stats: JSON.parse(String(row.stats_json)) as FileGuide['stats'],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      items,
+    };
+  }
+
+  saveFileGuide(input: {
+    projectId: string;
+    title: string;
+    mode: GuideMode;
+    entryFile?: string | null;
+    scopePrefix?: string | null;
+    matchByTitle?: boolean;
+    stats: FileGuide['stats'];
+    items: Array<{
+      orderIndex: number;
+      filePath: string;
+      layer: number;
+      inDegree: number;
+      outDegree: number;
+      lineCount: number;
+      symbols: PySymbolInfo[];
+      importedBySample: string[];
+      importsSample: string[];
+      reason: string;
+      aiReason?: string | null;
+      status?: StepStatus;
+    }>;
+  }): FileGuide {
+    const now = nowIso();
+    const existing = (
+      input.matchByTitle
+        ? this.db
+            .prepare('SELECT id FROM file_guides WHERE project_id = ? AND title = ?')
+            .get(input.projectId, input.title)
+        : this.db
+            .prepare(
+              `SELECT id FROM file_guides
+               WHERE project_id = ? AND mode = ?
+                 AND COALESCE(entry_file, '') = ?
+                 AND COALESCE(scope_prefix, '') = ?
+                 AND title NOT LIKE '专题%'`
+            )
+            .get(
+              input.projectId,
+              input.mode,
+              input.entryFile ?? '',
+              input.scopePrefix ?? ''
+            )
+    ) as Record<string, unknown> | undefined;
+
+    const prevStatusByFile = new Map<string, { status: StepStatus; aiReason: string | null }>();
+    if (existing) {
+      const oldItems = this.db
+        .prepare('SELECT file_path, status, ai_reason FROM file_guide_items WHERE guide_id = ?')
+        .all(String(existing.id)) as Record<string, unknown>[];
+      for (const oi of oldItems) {
+        prevStatusByFile.set(String(oi.file_path), {
+          status: String(oi.status) as StepStatus,
+          aiReason: oi.ai_reason ? String(oi.ai_reason) : null,
+        });
+      }
+    }
+
+    const guideId = existing ? String(existing.id) : randomUUID();
+
+    this.db.exec('BEGIN');
+    try {
+      if (existing) {
+        this.db
+          .prepare('UPDATE file_guides SET title = ?, stats_json = ?, updated_at = ? WHERE id = ?')
+          .run(input.title, JSON.stringify(input.stats), now, guideId);
+        this.db.prepare('DELETE FROM file_guide_items WHERE guide_id = ?').run(guideId);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO file_guides (id, project_id, title, mode, entry_file, scope_prefix, stats_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            guideId,
+            input.projectId,
+            input.title,
+            input.mode,
+            input.entryFile ?? null,
+            input.scopePrefix ?? null,
+            JSON.stringify(input.stats),
+            now,
+            now
+          );
+      }
+
+      const insertItem = this.db.prepare(
+        `INSERT INTO file_guide_items (
+           id, guide_id, order_index, file_path, layer, in_degree, out_degree, line_count,
+           symbols_json, imported_by_json, imports_json, reason, ai_reason, status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const item of input.items) {
+        const prev = prevStatusByFile.get(item.filePath);
+        insertItem.run(
+          randomUUID(),
+          guideId,
+          item.orderIndex,
+          item.filePath,
+          item.layer,
+          item.inDegree,
+          item.outDegree,
+          item.lineCount,
+          JSON.stringify(item.symbols),
+          JSON.stringify(item.importedBySample),
+          JSON.stringify(item.importsSample),
+          item.reason,
+          item.aiReason ?? prev?.aiReason ?? null,
+          item.status ?? prev?.status ?? 'unread',
+          now
+        );
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return this.getFileGuide(guideId)!;
+  }
+
+  getGuideItem(itemId: string): (FileGuideItem & { projectId: string }) | null {
+    const row = this.db
+      .prepare(
+        `SELECT gi.*, fg.project_id
+         FROM file_guide_items gi
+         JOIN file_guides fg ON gi.guide_id = fg.id
+         WHERE gi.id = ?`
+      )
+      .get(itemId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return { ...mapGuideItem(row), projectId: String(row.project_id) };
+  }
+
+  updateGuideItemStatus(
+    itemId: string,
+    status: StepStatus
+  ): (FileGuideItem & { projectId: string }) | null {
+    const now = nowIso();
+    const res = this.db
+      .prepare('UPDATE file_guide_items SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, now, itemId);
+    if (res.changes === 0) return null;
+    return this.getGuideItem(itemId);
+  }
+
+  updateGuideAiReasons(
+    guideId: string,
+    notes: Array<{ filePath: string; aiReason: string }>
+  ): FileGuide | null {
+    const guide = this.getFileGuide(guideId);
+    if (!guide) return null;
+    const now = nowIso();
+    const stmt = this.db.prepare(
+      'UPDATE file_guide_items SET ai_reason = ?, updated_at = ? WHERE guide_id = ? AND file_path = ?'
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const n of notes) {
+        stmt.run(n.aiReason, now, guideId, n.filePath);
+      }
+      this.db.prepare('UPDATE file_guides SET updated_at = ? WHERE id = ?').run(now, guideId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getFileGuide(guideId);
+  }
+
+  // --- Explain Cache ---
+
+  getExplainCache(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT answer_md FROM explain_cache WHERE key = ?')
+      .get(key) as Record<string, unknown> | undefined;
+    return row ? String(row.answer_md) : null;
+  }
+
+  putExplainCache(key: string, answerMd: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO explain_cache (key, answer_md, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET answer_md = excluded.answer_md, created_at = excluded.created_at`
+      )
+      .run(key, answerMd, nowIso());
+  }
+
+  // --- Markdown Export ---
+
+  exportPlanMarkdown(planId: string): string | null {
+    const plan = this.getReadingPlan(planId);
+    if (!plan) return null;
+    const project = this.getProject(plan.projectId);
+    const annotations = this.listAnnotations(plan.projectId);
+
+    const lines: string[] = [
+      `# ${plan.title}`,
+      '',
+      `- **Project**: \`${project?.name ?? ''}\` (\`${project?.rootPath ?? ''}\`)`,
+      `- **Topic**: ${plan.topic}`,
+      `- **Goal**: ${plan.goal}`,
+      `- **Updated**: ${plan.updatedAt}`,
+      '',
+      '## Reading Sequence',
+      '',
+    ];
+
+    for (const step of plan.steps) {
+      const checked = step.status === 'done' ? 'x' : ' ';
+      const loc =
+        step.startLine && step.endLine
+          ? `${step.filePath}:${step.startLine}-${step.endLine}`
+          : step.filePath;
+      const sym = step.symbolName ? ` (\`${step.symbolName}\`)` : '';
+      lines.push(`- [${checked}] **Step ${step.stepOrder}**: \`${loc}\`${sym} — _${step.status}_`);
+      lines.push(`  - ${step.reason}`);
+
+      const stepNotes = annotations.filter((a) => a.filePath === step.filePath);
+      for (const note of stepNotes) {
+        lines.push(`  - **Note (${note.startLine}-${note.endLine}): ${note.title}**`);
+        for (const nl of note.contentMd.split('\n')) {
+          lines.push(`    ${nl}`);
+        }
+      }
+    }
+
+    if (annotations.length > 0) {
+      lines.push('', '## All Annotations', '');
+      for (const note of annotations) {
+        lines.push(`### \`${note.filePath}:${note.startLine}-${note.endLine}\` — ${note.title}`);
+        if (note.symbolName) lines.push(`- **Symbol**: \`${note.symbolName}\``);
+        if (note.codeSnippet) {
+          lines.push('', '```', note.codeSnippet, '```');
+        }
+        lines.push('', note.contentMd, '');
+      }
+    }
+
+    return lines.join('\n');
+  }
+}
+
+function mapProject(row: Record<string, unknown>): Project {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    rootPath: String(row.root_path),
+    agyConversationId: row.agy_conversation_id ? String(row.agy_conversation_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapReaderContext(row: Record<string, unknown>): ReaderContext {
+  return {
+    projectId: String(row.project_id),
+    activeFile: row.active_file ? String(row.active_file) : null,
+    startLine: row.start_line !== null && row.start_line !== undefined ? Number(row.start_line) : null,
+    endLine: row.end_line !== null && row.end_line !== undefined ? Number(row.end_line) : null,
+    selectedText: row.selected_text ? String(row.selected_text) : null,
+    symbolName: row.symbol_name ? String(row.symbol_name) : null,
+    activeStepId: row.active_step_id ? String(row.active_step_id) : null,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapPlanStep(row: Record<string, unknown>): PlanStep {
+  return {
+    id: String(row.id),
+    planId: String(row.plan_id),
+    stepOrder: Number(row.step_order),
+    filePath: String(row.file_path),
+    symbolName: row.symbol_name ? String(row.symbol_name) : null,
+    startLine: row.start_line !== null && row.start_line !== undefined ? Number(row.start_line) : null,
+    endLine: row.end_line !== null && row.end_line !== undefined ? Number(row.end_line) : null,
+    reason: String(row.reason),
+    status: String(row.status) as StepStatus,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapAnnotation(row: Record<string, unknown>): Annotation {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    filePath: String(row.file_path),
+    symbolName: row.symbol_name ? String(row.symbol_name) : null,
+    startLine: Number(row.start_line),
+    endLine: Number(row.end_line),
+    codeSnippet: String(row.code_snippet),
+    codeHash: String(row.code_hash),
+    title: String(row.title),
+    contentMd: String(row.content_md),
+    sourceType: String(row.source_type) as AnnotationSource,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapQaMessage(row: Record<string, unknown>): QaMessage {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    filePath: row.file_path ? String(row.file_path) : null,
+    startLine: row.start_line !== null && row.start_line !== undefined ? Number(row.start_line) : null,
+    endLine: row.end_line !== null && row.end_line !== undefined ? Number(row.end_line) : null,
+    question: String(row.question),
+    answerMd: String(row.answer_md),
+    promotedAnnotationId: row.promoted_annotation_id ? String(row.promoted_annotation_id) : null,
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapGuideItem(row: Record<string, unknown>): FileGuideItem {
+  return {
+    id: String(row.id),
+    guideId: String(row.guide_id),
+    orderIndex: Number(row.order_index),
+    filePath: String(row.file_path),
+    layer: Number(row.layer),
+    inDegree: Number(row.in_degree),
+    outDegree: Number(row.out_degree),
+    lineCount: Number(row.line_count),
+    symbols: JSON.parse(String(row.symbols_json)) as PySymbolInfo[],
+    importedBySample: JSON.parse(String(row.imported_by_json)) as string[],
+    importsSample: JSON.parse(String(row.imports_json)) as string[],
+    reason: String(row.reason),
+    aiReason: row.ai_reason ? String(row.ai_reason) : null,
+    status: String(row.status) as StepStatus,
+    updatedAt: String(row.updated_at),
+  };
+}

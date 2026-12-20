@@ -1,0 +1,264 @@
+import type {
+  AgyStreamEvent,
+  Annotation,
+  FileGuide,
+  FileGuideItem,
+  GuideMode,
+  PlanStep,
+  Project,
+  ProjectBundle,
+  ReaderContext,
+  SearchMatch,
+  StepStatus,
+  TreeEntry,
+} from './types';
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+async function readSsePost<T>(
+  url: string,
+  body: unknown,
+  onEvent: (ev: T) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.error || `HTTP ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+    for (const chunk of chunks) {
+      const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+      if (!line) continue;
+      try {
+        onEvent(JSON.parse(line.slice(6)) as T);
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    }
+  }
+}
+
+export type ExplainPreset = 'explain' | 'why' | 'callers' | 'dataflow' | 'custom';
+export type ExplainStreamEvent = AgyStreamEvent & { cached?: boolean };
+
+export const api = {
+  listProjects(): Promise<{ projects: Project[] }> {
+    return requestJson('/api/projects');
+  },
+
+  openProject(rootPath: string, name?: string): Promise<ProjectBundle> {
+    return requestJson('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootPath, name }),
+    });
+  },
+
+  getProject(projectId: string): Promise<ProjectBundle> {
+    return requestJson(`/api/projects/${projectId}`);
+  },
+
+  updateContext(
+    projectId: string,
+    patch: Partial<Omit<ReaderContext, 'projectId' | 'updatedAt'>>
+  ): Promise<{ context: ReaderContext }> {
+    return requestJson(`/api/projects/${projectId}/context`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  },
+
+  getTree(projectId: string, dir = '', depth = 1): Promise<{ entries: TreeEntry[] }> {
+    const params = new URLSearchParams({ dir, depth: String(depth) });
+    return requestJson(`/api/projects/${projectId}/tree?${params.toString()}`);
+  },
+
+  getFile(
+    projectId: string,
+    filePath: string
+  ): Promise<{
+    file: { path: string; totalLines: number; startLine: number; endLine: number; content: string };
+    annotations: Annotation[];
+  }> {
+    const params = new URLSearchParams({ path: filePath });
+    return requestJson(`/api/projects/${projectId}/file?${params.toString()}`);
+  },
+
+  search(projectId: string, query: string): Promise<{ matches: SearchMatch[] }> {
+    const params = new URLSearchParams({ q: query });
+    return requestJson(`/api/projects/${projectId}/search?${params.toString()}`);
+  },
+
+  updateStepStatus(stepId: string, status: StepStatus): Promise<{ step: PlanStep }> {
+    return requestJson(`/api/steps/${stepId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  createAnnotation(
+    projectId: string,
+    payload: {
+      filePath: string;
+      symbolName?: string | null;
+      startLine: number;
+      endLine: number;
+      codeSnippet?: string;
+      title: string;
+      contentMd: string;
+      sourceType?: 'ai_generated' | 'from_qa' | 'user_note';
+    }
+  ): Promise<{ annotation: Annotation }> {
+    return requestJson(`/api/projects/${projectId}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteAnnotation(id: string): Promise<{ deleted: boolean }> {
+    return requestJson(`/api/annotations/${id}`, { method: 'DELETE' });
+  },
+
+  async exportPlanMarkdown(planId: string): Promise<string> {
+    const res = await fetch(`/api/plans/${planId}/export`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  },
+
+  async askStream(
+    projectId: string,
+    body: {
+      action: 'plan' | 'annotate' | 'qa';
+      prompt: string;
+      model?: string;
+      continueSession?: boolean;
+      contextOverride?: {
+        activeFile?: string | null;
+        startLine?: number | null;
+        endLine?: number | null;
+        selectedText?: string | null;
+        symbolName?: string | null;
+      };
+    },
+    onEvent: (ev: AgyStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return readSsePost<AgyStreamEvent>(`/api/projects/${projectId}/ask`, body, onEvent, signal);
+  },
+
+  async explainStream(
+    projectId: string,
+    body: {
+      filePath: string;
+      startLine: number;
+      endLine: number;
+      preset: ExplainPreset;
+      question?: string;
+      model?: string;
+      noCache?: boolean;
+      history?: Array<{ q: string; a: string }>;
+    },
+    onEvent: (ev: ExplainStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return readSsePost<ExplainStreamEvent>(
+      `/api/projects/${projectId}/explain`,
+      body,
+      onEvent,
+      signal
+    );
+  },
+
+  getFileGuides(projectId: string): Promise<{
+    fileGuides: FileGuide[];
+    suggestedEntries: string[];
+    graphCachedAt: string | null;
+  }> {
+    return requestJson(`/api/projects/${projectId}/file-guides`);
+  },
+
+  computeFileGuide(
+    projectId: string,
+    body: {
+      mode: GuideMode;
+      entryFile?: string;
+      scopePrefix?: string;
+      limit?: number;
+      refresh?: boolean;
+    }
+  ): Promise<{ guide: FileGuide; suggestedEntries: string[] }> {
+    return requestJson(`/api/projects/${projectId}/file-guides/compute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  updateGuideItemStatus(itemId: string, status: StepStatus): Promise<{ item: FileGuideItem }> {
+    return requestJson(`/api/guide-items/${itemId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  enrichFileGuideStream(
+    guideId: string,
+    model: string | undefined,
+    onEvent: (ev: AgyStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return readSsePost<AgyStreamEvent>(
+      `/api/file-guides/${guideId}/enrich`,
+      { model },
+      onEvent,
+      signal
+    );
+  },
+
+  computeTopicGuideStream(
+    projectId: string,
+    body: {
+      topic: string;
+      mode: GuideMode;
+      scopePrefix?: string;
+      model?: string;
+    },
+    onEvent: (ev: AgyStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return readSsePost<AgyStreamEvent>(
+      `/api/projects/${projectId}/file-guides/topic`,
+      body,
+      onEvent,
+      signal
+    );
+  },
+};

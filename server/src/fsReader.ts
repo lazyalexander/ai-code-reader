@@ -1,0 +1,276 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  'dist',
+  'build',
+  '.next',
+  '.turbo',
+]);
+
+export interface TreeEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'dir';
+  children?: TreeEntry[];
+}
+
+export function resolveSafePath(rootPath: string, relPath = ''): string {
+  const root = path.resolve(rootPath);
+  const cleaned = relPath.replace(/^\/+/, '');
+  const target = path.resolve(root, cleaned);
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    throw new Error(`Path escapes project root: ${relPath}`);
+  }
+  return target;
+}
+
+export function listTree(rootPath: string, relDir = '', maxDepth = 2): TreeEntry[] {
+  const dirPath = resolveSafePath(rootPath, relDir);
+  if (!fs.existsSync(dirPath)) {
+    throw new Error(`Directory not found: ${relDir}`);
+  }
+
+  function walk(absDir: string, currentRel: string, depth: number): TreeEntry[] {
+    const dirents = fs.readdirSync(absDir, { withFileTypes: true });
+    const entries: TreeEntry[] = [];
+
+    dirents.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    for (const d of dirents) {
+      if (d.isDirectory() && IGNORED_DIRS.has(d.name)) continue;
+      if (d.name === '.DS_Store') continue;
+
+      const rel = currentRel ? `${currentRel}/${d.name}` : d.name;
+      const abs = path.join(absDir, d.name);
+
+      if (d.isDirectory()) {
+        const entry: TreeEntry = { name: d.name, path: rel, type: 'dir' };
+        if (depth > 1) {
+          entry.children = walk(abs, rel, depth - 1);
+        }
+        entries.push(entry);
+      } else if (d.isFile()) {
+        entries.push({ name: d.name, path: rel, type: 'file' });
+      }
+    }
+    return entries;
+  }
+
+  return walk(dirPath, relDir.replace(/^\/+|\/+$/g, ''), maxDepth);
+}
+
+export function readFileSlice(
+  rootPath: string,
+  relPath: string,
+  startLine?: number,
+  endLine?: number
+): { path: string; totalLines: number; startLine: number; endLine: number; content: string } {
+  const absPath = resolveSafePath(rootPath, relPath);
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    throw new Error(`Not a file: ${relPath}`);
+  }
+  if (stat.size > 2 * 1024 * 1024) {
+    throw new Error(`File too large (>2MB): ${relPath}`);
+  }
+
+  const raw = fs.readFileSync(absPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  const totalLines = lines.length;
+
+  const s = Math.max(1, startLine ?? 1);
+  const e = Math.min(totalLines, endLine ?? totalLines);
+  const sliced = lines.slice(s - 1, e).join('\n');
+
+  return {
+    path: relPath,
+    totalLines,
+    startLine: s,
+    endLine: e,
+    content: sliced,
+  };
+}
+
+export interface SearchMatch {
+  filePath: string;
+  line: number;
+  text: string;
+}
+
+export function searchRepo(rootPath: string, query: string, limit = 50): SearchMatch[] {
+  const root = path.resolve(rootPath);
+  if (!query.trim()) return [];
+
+  const rg = spawnSync(
+    'rg',
+    ['--line-number', '--no-heading', '--max-count', '5', '--color', 'never', query, root],
+    { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
+  );
+
+  if (rg.error || (rg.status !== 0 && rg.status !== 1)) {
+    return [];
+  }
+
+  const matches: SearchMatch[] = [];
+  for (const line of rg.stdout.split('\n')) {
+    if (!line) continue;
+    const firstColon = line.indexOf(':');
+    const secondColon = line.indexOf(':', firstColon + 1);
+    if (firstColon < 0 || secondColon < 0) continue;
+
+    const absFile = line.slice(0, firstColon);
+    const lineNum = Number(line.slice(firstColon + 1, secondColon));
+    const text = line.slice(secondColon + 1);
+    matches.push({
+      filePath: path.relative(root, absFile),
+      line: lineNum,
+      text: text.slice(0, 300),
+    });
+    if (matches.length >= limit) break;
+  }
+
+  return matches;
+}
+
+// --- Path / range validation (guards against AI-fabricated paths and line numbers) ---
+
+export function normalizeRelPath(rootPath: string, p: string): string {
+  const root = path.resolve(rootPath);
+  let s = p.trim().replace(/^file:\/\//, '');
+  s = s.replace(/#L\d+.*$/, '');
+  if (path.isAbsolute(s)) {
+    return path.relative(root, s).split(path.sep).join('/');
+  }
+  return s.replace(/^\.\//, '').replace(/^\/+/, '');
+}
+
+export type RangeCheck =
+  | { ok: true; path: string; totalLines: number | null }
+  | { ok: false; error: string };
+
+function suggestSimilar(rootPath: string, relPath: string): string[] {
+  const base = path.basename(relPath);
+  if (!base) return [];
+  const rg = spawnSync('rg', ['--files', '--glob', `**/${base}`, path.resolve(rootPath)], {
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024,
+  });
+  if (rg.error || !rg.stdout) return [];
+  return rg.stdout
+    .split('\n')
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((f) => path.relative(path.resolve(rootPath), f));
+}
+
+export function validateRange(
+  rootPath: string,
+  relPath: string,
+  startLine?: number | null,
+  endLine?: number | null
+): RangeCheck {
+  const normalized = normalizeRelPath(rootPath, relPath);
+  let abs: string;
+  try {
+    abs = resolveSafePath(rootPath, normalized);
+  } catch {
+    return { ok: false, error: `路径不在项目根目录内: ${relPath}` };
+  }
+
+  if (!fs.existsSync(abs)) {
+    const similar = suggestSimilar(rootPath, normalized);
+    const hint = similar.length ? `（是否指: ${similar.join(', ')}）` : '';
+    return { ok: false, error: `文件不存在: ${normalized}${hint}` };
+  }
+  const stat = fs.statSync(abs);
+  if (!stat.isFile()) {
+    return { ok: false, error: `不是文件: ${normalized}` };
+  }
+
+  if (startLine != null && startLine < 1) {
+    return { ok: false, error: `${normalized}: 起始行必须 >= 1` };
+  }
+  if (startLine != null && endLine != null && endLine < startLine) {
+    return { ok: false, error: `${normalized}: 结束行 ${endLine} 小于起始行 ${startLine}` };
+  }
+
+  if (stat.size > 2 * 1024 * 1024) {
+    return { ok: true, path: normalized, totalLines: null };
+  }
+
+  const totalLines = fs.readFileSync(abs, 'utf8').split(/\r?\n/).length;
+  if (startLine != null && startLine > totalLines) {
+    return {
+      ok: false,
+      error: `${normalized}: 起始行 ${startLine} 超出文件总行数 ${totalLines}`,
+    };
+  }
+  if (endLine != null && endLine > totalLines) {
+    return {
+      ok: false,
+      error: `${normalized}: 结束行 ${endLine} 超出文件总行数 ${totalLines}`,
+    };
+  }
+  return { ok: true, path: normalized, totalLines };
+}
+
+// --- Lightweight code context for explain prompts ---
+
+export function describeContext(
+  content: string,
+  startLine: number,
+  endLine: number,
+  filePath: string
+): { scope: string[]; imports: string[] } {
+  const lines = content.split(/\r?\n/);
+
+  const imports: string[] = [];
+  for (let i = 0; i < Math.min(lines.length, 150) && imports.length < 40; i++) {
+    if (/^(import |from \S+ import |#include )/.test(lines[i])) {
+      imports.push(lines[i]);
+      if (lines[i].includes('(') && !lines[i].includes(')')) {
+        let j = i + 1;
+        while (j < lines.length && j < i + 20 && imports.length < 60) {
+          imports.push(lines[j]);
+          if (lines[j].includes(')')) break;
+          j++;
+        }
+        i = j;
+      }
+    }
+  }
+
+  const scope: string[] = [];
+  if (/\.pyi?$/.test(filePath)) {
+    let selIndent = 0;
+    for (let i = startLine - 1; i <= Math.min(endLine, lines.length) - 1; i++) {
+      if (lines[i].trim()) {
+        selIndent = lines[i].length - lines[i].trimStart().length;
+        break;
+      }
+    }
+    let threshold = selIndent;
+    for (let i = startLine - 1; i >= 0 && threshold > 0; i--) {
+      const m = /^(\s*)(async\s+def|def|class)\s+([A-Za-z_]\w*)/.exec(lines[i]);
+      if (m && m[1].length < threshold) {
+        scope.unshift(`${m[2].replace(/\s+/g, ' ')} ${m[3]} (L${i + 1})`);
+        threshold = m[1].length;
+      }
+    }
+  }
+
+  return { scope, imports };
+}
