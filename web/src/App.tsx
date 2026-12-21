@@ -193,6 +193,10 @@ export function App() {
       const bundle = await api.getProject(projectId);
       setActiveProject(bundle.project);
       setRepoPathInput(bundle.project.rootPath);
+      setNavState({ stack: [], index: -1 });
+      setRefsState({ open: false, title: '', locations: [], loading: false });
+      setNoticeBanner(null);
+      setErrorBanner(null);
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
       setDiagrams(bundle.diagrams ?? []);
@@ -343,6 +347,9 @@ export function App() {
       setErrorBanner(null);
       const bundle = await api.openProject(trimmed);
       setActiveProject(bundle.project);
+      setNavState({ stack: [], index: -1 });
+      setRefsState({ open: false, title: '', locations: [], loading: false });
+      setNoticeBanner(null);
       setPlans(bundle.plans);
       setFileGuides(bundle.fileGuides ?? []);
       setDiagrams(bundle.diagrams ?? []);
