@@ -108,7 +108,7 @@ export function QaDrawer({
                     marginBottom: 6,
                   }}
                 >
-                  <Loader2 size={13} />
+                  <Loader2 size={13} className="spin" />
                   <span>{streamingStatus || 'agy 思考中...'}</span>
                 </div>
                 {streamingText && (

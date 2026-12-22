@@ -338,7 +338,7 @@ export function ExplainPopover({
             <div className="explain-turn-q">
               <span>{activeQuestion}</span>
               <span style={{ color: 'var(--accent)', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Loader2 size={12} />
+                <Loader2 size={12} className="spin" />
                 {status}
               </span>
             </div>

@@ -29,7 +29,7 @@ export function ReferencesTray({
       <div className="refs-tray-body">
         {loading ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)', fontSize: 12, padding: 6 }}>
-            <Loader2 size={13} />
+            <Loader2 size={13} className="spin" />
             Pyright 正在全仓查找引用...
           </div>
         ) : locations.length === 0 ? (

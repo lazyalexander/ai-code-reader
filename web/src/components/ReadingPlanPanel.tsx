@@ -127,6 +127,14 @@ export function ReadingPlanPanel({
             <div style={{ fontSize: 11, color: 'var(--accent)' }}>
               进度：{doneCount} / {activePlan.steps.length} 已完成（点击左侧圆圈可切换状态）
             </div>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${activePlan.steps.length ? Math.round((doneCount / activePlan.steps.length) * 100) : 0}%`,
+                }}
+              />
+            </div>
           </div>
 
           {activePlan.steps.map((step) => {

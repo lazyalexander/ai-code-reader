@@ -2,13 +2,17 @@ import Editor, { loader, type OnMount } from '@monaco-editor/react';
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
+  ChevronRight,
   Clock,
   Crosshair,
   Eye,
   EyeOff,
+  FileCode2,
   GitFork,
   MessageSquarePlus,
   Sparkles,
+  X,
 } from 'lucide-react';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
@@ -30,6 +34,39 @@ import { TrailPopover } from './TrailPopover';
 
 loader.config({ monaco });
 
+monaco.editor.defineTheme('codereader-obsidian', {
+  base: 'vs-dark',
+  inherit: true,
+  rules: [
+    { token: 'comment', foreground: '64748b', fontStyle: 'italic' },
+    { token: 'keyword', foreground: 'c084fc' },
+    { token: 'string', foreground: '86efac' },
+    { token: 'number', foreground: 'fbbf24' },
+    { token: 'type', foreground: '67e8f9' },
+    { token: 'identifier', foreground: 'e2e8f0' },
+    { token: 'delimiter', foreground: '94a3b8' },
+  ],
+  colors: {
+    'editor.background': '#090c12',
+    'editor.foreground': '#e2e8f0',
+    'editorGutter.background': '#0b0f17',
+    'editorLineNumber.foreground': '#475569',
+    'editorLineNumber.activeForeground': '#93c5fd',
+    'editor.lineHighlightBackground': '#111827',
+    'editor.lineHighlightBorder': '#1e293b',
+    'editor.selectionBackground': '#2563eb44',
+    'editor.inactiveSelectionBackground': '#2563eb26',
+    'editorCursor.foreground': '#60a5fa',
+    'editorIndentGuide.background1': '#1e293b',
+    'editorIndentGuide.activeBackground1': '#3b82f688',
+    'editorWidget.background': '#121823',
+    'editorWidget.border': '#334155',
+    'editorHoverWidget.background': '#121823',
+    'editorHoverWidget.border': '#3b82f655',
+    'minimap.background': '#090c12',
+  },
+});
+
 export interface CodeSelection {
   filePath: string;
   startLine: number;
@@ -46,6 +83,7 @@ export interface FocusTarget {
 interface CodeViewerProps {
   projectId: string;
   filePath: string | null;
+  openFiles: string[];
   content: string;
   annotations: Annotation[];
   focusTarget: FocusTarget | null;
@@ -53,6 +91,8 @@ interface CodeViewerProps {
   canGoBack: boolean;
   canGoForward: boolean;
   trail: ReadingTrailEntry[];
+  onSelectTab: (filePath: string) => void;
+  onCloseTab: (filePath: string) => void;
   onGoBack: () => void;
   onGoForward: () => void;
   onJumpTrail: (entry: ReadingTrailEntry) => void;
@@ -125,6 +165,7 @@ function renderSimpleMdHtml(md: string): string {
 export function CodeViewer({
   projectId,
   filePath,
+  openFiles,
   content,
   annotations,
   focusTarget,
@@ -132,6 +173,8 @@ export function CodeViewer({
   canGoBack,
   canGoForward,
   trail,
+  onSelectTab,
+  onCloseTab,
   onGoBack,
   onGoForward,
   onJumpTrail,
@@ -660,16 +703,64 @@ export function CodeViewer({
     return () => cancelAnimationFrame(rafId);
   }, [filePath, content, annotations, showAnnotations, collapsedIds, onDeleteAnnotation]);
 
+  // Close trail popover on Esc or outside click
+  useEffect(() => {
+    if (!showTrail) return;
+    const onDown = () => setShowTrail(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowTrail(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showTrail]);
+
+  const pathSegments = filePath ? filePath.split('/') : [];
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
+      {openFiles.length > 0 && (
+        <div className="open-tabs-bar">
+          {openFiles.map((fp) => {
+            const active = fp === filePath;
+            const base = fp.split('/').pop() ?? fp;
+            return (
+              <div
+                key={fp}
+                className={`file-tab ${active ? 'active' : ''}`}
+                onClick={() => onSelectTab(fp)}
+                title={fp}
+              >
+                <FileCode2 size={12} color={active ? '#60a5fa' : '#64748b'} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{base}</span>
+                <button
+                  type="button"
+                  className="file-tab-close"
+                  title="关闭标签"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(fp);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       <div className="editor-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
           <button
             type="button"
             className="btn-ghost"
             disabled={!canGoBack}
             onClick={onGoBack}
-            title="后退到上一位置"
+            title="后退到上一位置 (Alt + ←)"
           >
             <ArrowLeft size={14} />
           </button>
@@ -678,31 +769,33 @@ export function CodeViewer({
             className="btn-ghost"
             disabled={!canGoForward}
             onClick={onGoForward}
-            title="前进到下一位置"
+            title="前进到下一位置 (Alt + →)"
           >
             <ArrowRight size={14} />
           </button>
           <button
             type="button"
-            className="btn-ghost"
+            className={`btn-ghost ${showTrail ? 'btn-icon-active' : ''}`}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setShowTrail((v) => !v)}
             title="查看持久化阅读轨迹"
-            style={{ color: showTrail ? 'var(--accent)' : undefined }}
           >
             <Clock size={14} />
           </button>
-          <div
-            style={{
-              fontFamily: 'var(--font-mono)',
-              fontSize: 12,
-              color: filePath ? 'var(--text)' : 'var(--text-muted)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={filePath ?? undefined}
-          >
-            {filePath ?? '请从左侧文件树或阅读序列中选择一个文件'}
+          <div className="divider-v" style={{ margin: '0 4px' }} />
+          <div className="breadcrumb" title={filePath ?? undefined}>
+            {pathSegments.length > 0 ? (
+              pathSegments.map((seg, idx) => (
+                <span key={`${seg}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  {idx > 0 && <ChevronRight size={11} style={{ opacity: 0.45 }} />}
+                  <span className={idx === pathSegments.length - 1 ? 'breadcrumb-file' : undefined}>
+                    {seg}
+                  </span>
+                </span>
+              ))
+            ) : (
+              <span>请从左侧文件树、文件路线或阅读序列中选择文件</span>
+            )}
           </div>
         </div>
 
@@ -784,7 +877,7 @@ export function CodeViewer({
           <>
             <Editor
               height="100%"
-              theme="vs-dark"
+              theme="codereader-obsidian"
               path={`codereader:///${projectId}/${filePath}`}
               language={detectLanguage(filePath)}
               value={content}
@@ -793,8 +886,12 @@ export function CodeViewer({
                 readOnly: true,
                 minimap: { enabled: true },
                 fontSize: 13,
-                lineHeight: 20,
+                fontFamily: "'JetBrains Mono', 'SF Mono', 'Fira Code', Menlo, Monaco, monospace",
+                fontLigatures: true,
+                lineHeight: 21,
+                padding: { top: 10, bottom: 24 },
                 scrollBeyondLastLine: false,
+                smoothScrolling: true,
                 automaticLayout: true,
                 wordWrap: 'off',
                 renderLineHighlight: 'all',
@@ -822,22 +919,25 @@ export function CodeViewer({
             )}
           </>
         ) : (
-          <div
-            style={{
-              height: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: 'var(--text-muted)',
-              padding: 24,
-              textAlign: 'center',
-            }}
-          >
+          <div className="empty-state">
+            <div className="brand-icon" style={{ width: 44, height: 44, borderRadius: 12 }}>
+              <BookOpen size={22} color="#60a5fa" />
+            </div>
             <div>
-              <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>
-                只读源码伴读视图
+              <div style={{ fontSize: 16, fontWeight: 650, color: 'var(--text)', marginBottom: 6 }}>
+                AI Code Reader · 只读源码伴读视图
               </div>
-              <div>打开文件后，用鼠标框选任意代码段即可一键生成行内虚拟注释或针对选区提问。</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
+                在左侧打开任意源码文件，框选代码即可弹出伴读解释或行内虚拟注释，绝不修改目标仓库文件。
+              </div>
+            </div>
+            <div className="shortcut-grid">
+              <span className="kbd-pill"><kbd>⌘</kbd> + 点击 跳转定义</span>
+              <span className="kbd-pill"><kbd>F12</kbd> 转到定义</span>
+              <span className="kbd-pill"><kbd>⇧ F12</kbd> 查找引用</span>
+              <span className="kbd-pill"><kbd>⌥ ←/→</kbd> 前进后退</span>
+              <span className="kbd-pill"><kbd>⌘ B</kbd> 切换左侧栏</span>
+              <span className="kbd-pill"><kbd>⌘ J</kbd> 切换右侧栏</span>
             </div>
           </div>
         )}

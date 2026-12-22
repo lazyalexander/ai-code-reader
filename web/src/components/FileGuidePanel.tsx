@@ -172,7 +172,7 @@ export function FileGuidePanel({
             style={{ justifyContent: 'center' }}
             disabled={computingTopic || !topic.trim()}
           >
-            {computingTopic ? <Loader2 size={14} /> : <Sparkles size={14} />}
+            {computingTopic ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
             {computingTopic ? (topicStatus || 'agy 调研专题中...') : '按专题生成文件路线'}
           </button>
         </form>
@@ -221,7 +221,7 @@ export function FileGuidePanel({
               disabled={computing}
               onClick={() => handleCompute(false)}
             >
-              {computing ? <Loader2 size={14} /> : <Compass size={14} />}
+              {computing ? <Loader2 size={14} className="spin" /> : <Compass size={14} />}
               {computing ? '分析依赖图中...' : '计算推荐阅读顺序'}
             </button>
             <button
@@ -261,7 +261,7 @@ export function FileGuidePanel({
                 disabled={enriching}
                 onClick={() => onEnrichGuide(activeGuide.id)}
               >
-                {enriching ? <Loader2 size={13} /> : <Sparkles size={13} />}
+                {enriching ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
                 {enriching ? '补导读中...' : '补充导读'}
               </button>
               {onCreateDiagram && (
@@ -299,6 +299,14 @@ export function FileGuidePanel({
             </div>
             <div style={{ color: 'var(--accent)', marginTop: 2 }}>
               进度：{doneCount} / {activeGuide.items.length} 已读
+            </div>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${activeGuide.items.length ? Math.round((doneCount / activeGuide.items.length) * 100) : 0}%`,
+                }}
+              />
             </div>
           </div>
 

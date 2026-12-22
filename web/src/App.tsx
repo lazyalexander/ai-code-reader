@@ -2,12 +2,15 @@ import {
   BookOpen,
   Compass,
   FolderGit2,
+  FolderPlus,
   GitCommitHorizontal,
   ListOrdered,
   ListTree,
+  PanelLeft,
+  PanelRight,
   Search as SearchIcon,
-  Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
@@ -49,6 +52,20 @@ export function App() {
   const [repoPathInput, setRepoPathInput] = useState(DEFAULT_REPO_HINT);
 
   const [leftTab, setLeftTab] = useState<'tree' | 'outline' | 'guide' | 'plan' | 'search'>('tree');
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [leftWidth, setLeftWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('codereader.leftWidth'));
+    return Number.isFinite(saved) && saved >= 220 && saved <= 520 ? saved : 310;
+  });
+  const [rightWidth, setRightWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('codereader.rightWidth'));
+    return Number.isFinite(saved) && saved >= 280 && saved <= 680 ? saved : 380;
+  });
+  const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
+  const [showRepoPopover, setShowRepoPopover] = useState(false);
+
+  const [openFiles, setOpenFiles] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState('');
   const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null);
@@ -128,6 +145,9 @@ export function App() {
       try {
         const res = await api.getFile(projectId, filePath);
         setActiveFile(filePath);
+        setOpenFiles((prev) =>
+          prev.includes(filePath) ? prev : [...prev, filePath].slice(-12)
+        );
         setFileContent(res.file.content);
         // Merge re-anchored annotations (with anchorStatus) back into state
         setAnnotations((prev) => {
@@ -193,6 +213,7 @@ export function App() {
       const bundle = await api.getProject(projectId);
       setActiveProject(bundle.project);
       setRepoPathInput(bundle.project.rootPath);
+      setOpenFiles([]);
       setNavState({ stack: [], index: -1 });
       setRefsState({ open: false, title: '', locations: [], loading: false });
       setNoticeBanner(null);
@@ -302,6 +323,7 @@ export function App() {
             const rest = prev.filter((d) => d.id !== ev.diagram.id);
             return [ev.diagram, ...rest];
           });
+          setRightOpen(true);
           setRightTab('diagrams');
         } else if (ev.type === 'diagram_deleted') {
           setDiagrams((prev) => prev.filter((d) => d.id !== ev.diagramId));
@@ -347,6 +369,8 @@ export function App() {
       setErrorBanner(null);
       const bundle = await api.openProject(trimmed);
       setActiveProject(bundle.project);
+      setShowRepoPopover(false);
+      setOpenFiles([]);
       setNavState({ stack: [], index: -1 });
       setRefsState({ open: false, title: '', locations: [], loading: false });
       setNoticeBanner(null);
@@ -720,6 +744,7 @@ export function App() {
     try {
       const res = await api.createDepGraphDiagram(activeProject.id, opts);
       setDiagrams((prev) => [res.diagram, ...prev.filter((d) => d.id !== res.diagram.id)]);
+      setRightOpen(true);
       setRightTab('diagrams');
     } catch (err) {
       setErrorBanner((err as Error).message);
@@ -820,6 +845,86 @@ export function App() {
     }
   };
 
+  const handleCloseTab = (fp: string) => {
+    setOpenFiles((prev) => {
+      const idx = prev.indexOf(fp);
+      const next = prev.filter((x) => x !== fp);
+      if (fp === activeFile) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        if (fallback && activeProject) {
+          void loadFile(activeProject.id, fallback, undefined, undefined, false);
+        } else {
+          setActiveFile(null);
+          setFileContent('');
+        }
+      }
+      return next;
+    });
+  };
+
+  // Auto-dismiss success/info toast after 3.5s
+  useEffect(() => {
+    if (!noticeBanner) return;
+    const t = window.setTimeout(() => setNoticeBanner(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [noticeBanner]);
+
+  // Persist sidebar widths
+  useEffect(() => {
+    localStorage.setItem('codereader.leftWidth', String(leftWidth));
+  }, [leftWidth]);
+
+  useEffect(() => {
+    localStorage.setItem('codereader.rightWidth', String(rightWidth));
+  }, [rightWidth]);
+
+  // Global IDE keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setLeftOpen((v) => !v);
+      } else if (mod && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setRightOpen((v) => !v);
+      } else if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        void handleGoBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        void handleGoForward();
+      } else if (e.key === 'Escape' && showRepoPopover) {
+        setShowRepoPopover(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleGoBack, handleGoForward, showRepoPopover]);
+
+  // Drag resize sidebars smoothly
+  useEffect(() => {
+    if (!draggingSide) return;
+    const onMove = (e: MouseEvent) => {
+      if (draggingSide === 'left') {
+        setLeftWidth(Math.min(520, Math.max(220, e.clientX)));
+      } else {
+        setRightWidth(Math.min(680, Math.max(280, window.innerWidth - e.clientX)));
+      }
+    };
+    const onUp = () => setDraggingSide(null);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [draggingSide]);
+
   const fileAnnotations = useMemo(
     () =>
       activeFile
@@ -833,13 +938,18 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
-            <BookOpen size={18} color="#58a6ff" />
+            <span className="brand-icon">
+              <BookOpen size={14} color="#93c5fd" />
+            </span>
             <span>AI Code Reader</span>
           </div>
+
+          <div className="divider-v" />
 
           {projects.length > 0 && (
             <select
               className="select"
+              style={{ fontWeight: 500, minWidth: 120 }}
               value={activeProject?.id ?? ''}
               onChange={(e) => {
                 if (e.target.value) void openProjectById(e.target.value);
@@ -853,19 +963,15 @@ export function App() {
             </select>
           )}
 
-          <form className="project-input-group" onSubmit={handleOpenRepo}>
-            <input
-              className="input"
-              style={{ width: 340, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-              value={repoPathInput}
-              onChange={(e) => setRepoPathInput(e.target.value)}
-              placeholder="输入本地代码仓库绝对路径（如 /path/to/repo）..."
-            />
-            <button className="btn" type="submit">
-              <FolderGit2 size={14} />
-              打开项目
-            </button>
-          </form>
+          <button
+            type="button"
+            className={`btn ${showRepoPopover ? 'btn-icon-active' : ''}`}
+            onClick={() => setShowRepoPopover((v) => !v)}
+            title="打开新的本地代码仓库"
+          >
+            <FolderPlus size={14} />
+            打开仓库
+          </button>
         </div>
 
         <div className="topbar-right">
@@ -875,9 +981,10 @@ export function App() {
               className="btn"
               style={{
                 fontSize: 11.5,
-                padding: '3px 8px',
-                borderColor: commitChanged ? 'var(--amber)' : undefined,
-                color: commitChanged ? 'var(--amber)' : 'var(--text-muted)',
+                padding: '4px 9px',
+                borderColor: commitChanged ? 'rgba(251, 191, 36, 0.5)' : undefined,
+                color: commitChanged ? 'var(--amber)' : 'var(--text-secondary)',
+                background: commitChanged ? 'var(--amber-soft)' : undefined,
               }}
               onClick={() => void handlePinCommit()}
               title={
@@ -889,152 +996,176 @@ export function App() {
               <GitCommitHorizontal size={13} />
               {gitInfo.branch ? `${gitInfo.branch}@` : ''}
               {gitInfo.commit}
-              {commitChanged ? ' (点击校准注释)' : ''}
+              {commitChanged ? ' · 校准注释' : ''}
             </button>
           )}
-          {noticeBanner && !errorBanner && (
-            <span
-              style={{
-                color: 'var(--green)',
-                fontSize: 12,
-                maxWidth: 320,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={noticeBanner}
-            >
-              {noticeBanner}
-            </span>
-          )}
-          {errorBanner && (
-            <span
-              style={{
-                color: 'var(--red)',
-                fontSize: 12,
-                maxWidth: 320,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={errorBanner}
-            >
-              {errorBanner}
-            </span>
-          )}
+
+          <div className="divider-v" />
+
+          <button
+            type="button"
+            className={`btn-ghost ${leftOpen ? 'btn-icon-active' : ''}`}
+            onClick={() => setLeftOpen((v) => !v)}
+            title="显示/隐藏左侧面板 (⌘B)"
+          >
+            <PanelLeft size={15} />
+          </button>
+          <button
+            type="button"
+            className={`btn-ghost ${rightOpen ? 'btn-icon-active' : ''}`}
+            onClick={() => setRightOpen((v) => !v)}
+            title="显示/隐藏右侧面板 (⌘J)"
+          >
+            <PanelRight size={15} />
+          </button>
+
           <span className={`badge ${liveConnected ? 'badge-ok' : ''}`}>
-            {liveConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
-            {liveConnected ? 'MCP + SSE 实时联动' : '未连接'}
+            {liveConnected ? <span className="live-dot" /> : <WifiOff size={12} />}
+            {liveConnected ? 'MCP 实时联动' : '未连接'}
           </span>
         </div>
+
+        {showRepoPopover && (
+          <div className="repo-popover" onMouseDown={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 12.5 }}>打开本地代码仓库</span>
+              <button type="button" className="btn-ghost" onClick={() => setShowRepoPopover(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <form onSubmit={handleOpenRepo} style={{ display: 'flex', gap: 6 }}>
+              <input
+                autoFocus
+                className="input"
+                style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                value={repoPathInput}
+                onChange={(e) => setRepoPathInput(e.target.value)}
+                placeholder="输入本地仓库绝对路径，如 /path/to/repo"
+              />
+              <button className="btn btn-primary" type="submit">
+                打开
+              </button>
+            </form>
+          </div>
+        )}
       </header>
 
       {activeProject ? (
-        <main className="workspace">
-          {/* Left Pane: Explorer / Reading Plan / Search */}
-          <section className="pane pane-left">
-            <div className="pane-tabs">
-              <button
-                type="button"
-                className={`tab-btn ${leftTab === 'tree' ? 'active' : ''}`}
-                onClick={() => setLeftTab('tree')}
-              >
-                <FolderGit2 size={14} />
-                文件
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${leftTab === 'outline' ? 'active' : ''}`}
-                onClick={() => setLeftTab('outline')}
-              >
-                <ListTree size={14} />
-                大纲
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${leftTab === 'guide' ? 'active' : ''}`}
-                onClick={() => setLeftTab('guide')}
-              >
-                <Compass size={14} />
-                文件路线
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${leftTab === 'plan' ? 'active' : ''}`}
-                onClick={() => setLeftTab('plan')}
-              >
-                <ListOrdered size={14} />
-                序列 ({plans.length})
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${leftTab === 'search' ? 'active' : ''}`}
-                onClick={() => setLeftTab('search')}
-              >
-                <SearchIcon size={14} />
-                搜索
-              </button>
-            </div>
+        <main className="workspace-flex">
+          {/* Left Pane: Explorer / Outline / File Guide / Plan / Search */}
+          {leftOpen && (
+            <>
+              <section className="pane pane-left" style={{ width: leftWidth }}>
+                <div className="pane-tabs">
+                  <button
+                    type="button"
+                    className={`tab-btn ${leftTab === 'tree' ? 'active' : ''}`}
+                    onClick={() => setLeftTab('tree')}
+                  >
+                    <FolderGit2 size={13} />
+                    文件
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${leftTab === 'outline' ? 'active' : ''}`}
+                    onClick={() => setLeftTab('outline')}
+                  >
+                    <ListTree size={13} />
+                    大纲
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${leftTab === 'guide' ? 'active' : ''}`}
+                    onClick={() => setLeftTab('guide')}
+                  >
+                    <Compass size={13} />
+                    路线
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${leftTab === 'plan' ? 'active' : ''}`}
+                    onClick={() => setLeftTab('plan')}
+                  >
+                    <ListOrdered size={13} />
+                    序列{plans.length > 0 ? ` (${plans.length})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${leftTab === 'search' ? 'active' : ''}`}
+                    onClick={() => setLeftTab('search')}
+                  >
+                    <SearchIcon size={13} />
+                    搜索
+                  </button>
+                </div>
 
-            <div className="pane-body">
-              {leftTab === 'tree' && (
-                <FileTree
-                  projectId={activeProject.id}
-                  activeFile={activeFile}
-                  onSelectFile={(fp) => void loadFile(activeProject.id, fp)}
-                />
-              )}
-              {leftTab === 'outline' && (
-                <OutlinePanel
-                  filePath={activeFile}
-                  symbols={outlineSymbols}
-                  loading={outlineLoading}
-                  onJumpToLine={(ln) => triggerFocus(ln)}
-                />
-              )}
-              {leftTab === 'guide' && (
-                <FileGuidePanel
-                  activeFile={activeFile}
-                  guides={fileGuides}
-                  suggestedEntries={suggestedEntries}
-                  computing={computingGuide}
-                  computingTopic={computingTopicGuide}
-                  topicStatus={topicGuideStatus}
-                  enriching={enrichingGuide}
-                  onComputeGuide={(o) => void handleComputeGuide(o)}
-                  onComputeTopicGuide={(o) => void handleComputeTopicGuide(o)}
-                  onEnrichGuide={(id) => void handleEnrichGuide(id)}
-                  onCreateDiagram={(guideId) => void handleCreateDepGraph({ guideId })}
-                  onSelectItem={(it, ln) => void handleSelectGuideItem(it, ln)}
-                  onToggleStatus={(id, st) => void handleToggleGuideStatus(id, st)}
-                />
-              )}
-              {leftTab === 'plan' && (
-                <ReadingPlanPanel
-                  plans={plans}
-                  activeStepId={activeStepId}
-                  generating={generatingPlan}
-                  onGeneratePlan={(t) => void handleGeneratePlan(t)}
-                  onSelectStep={(s) => void handleSelectStep(s)}
-                  onToggleStepStatus={(id, st) => void handleToggleStepStatus(id, st)}
-                  onExportPlan={(p) => void handleExportPlan(p)}
-                />
-              )}
-              {leftTab === 'search' && (
-                <SearchPanel
-                  projectId={activeProject.id}
-                  onSelectMatch={(fp, ln) => void loadFile(activeProject.id, fp, ln)}
-                />
-              )}
-            </div>
-          </section>
+                <div className="pane-body">
+                  {leftTab === 'tree' && (
+                    <FileTree
+                      projectId={activeProject.id}
+                      activeFile={activeFile}
+                      onSelectFile={(fp) => void loadFile(activeProject.id, fp)}
+                    />
+                  )}
+                  {leftTab === 'outline' && (
+                    <OutlinePanel
+                      filePath={activeFile}
+                      symbols={outlineSymbols}
+                      loading={outlineLoading}
+                      onJumpToLine={(ln) => triggerFocus(ln)}
+                    />
+                  )}
+                  {leftTab === 'guide' && (
+                    <FileGuidePanel
+                      activeFile={activeFile}
+                      guides={fileGuides}
+                      suggestedEntries={suggestedEntries}
+                      computing={computingGuide}
+                      computingTopic={computingTopicGuide}
+                      topicStatus={topicGuideStatus}
+                      enriching={enrichingGuide}
+                      onComputeGuide={(o) => void handleComputeGuide(o)}
+                      onComputeTopicGuide={(o) => void handleComputeTopicGuide(o)}
+                      onEnrichGuide={(id) => void handleEnrichGuide(id)}
+                      onCreateDiagram={(guideId) => void handleCreateDepGraph({ guideId })}
+                      onSelectItem={(it, ln) => void handleSelectGuideItem(it, ln)}
+                      onToggleStatus={(id, st) => void handleToggleGuideStatus(id, st)}
+                    />
+                  )}
+                  {leftTab === 'plan' && (
+                    <ReadingPlanPanel
+                      plans={plans}
+                      activeStepId={activeStepId}
+                      generating={generatingPlan}
+                      onGeneratePlan={(t) => void handleGeneratePlan(t)}
+                      onSelectStep={(s) => void handleSelectStep(s)}
+                      onToggleStepStatus={(id, st) => void handleToggleStepStatus(id, st)}
+                      onExportPlan={(p) => void handleExportPlan(p)}
+                    />
+                  )}
+                  {leftTab === 'search' && (
+                    <SearchPanel
+                      projectId={activeProject.id}
+                      onSelectMatch={(fp, ln) => void loadFile(activeProject.id, fp, ln)}
+                    />
+                  )}
+                </div>
+              </section>
+              <div
+                className={`resize-handle ${draggingSide === 'left' ? 'dragging' : ''}`}
+                onMouseDown={() => setDraggingSide('left')}
+                title="拖拽调整左侧栏宽度"
+              />
+            </>
+          )}
 
           {/* Center Pane: Monaco Code Viewer + Inline Virtual Annotations + References Tray */}
-          <section className="pane">
+          <section className="pane pane-center">
             <div style={{ flex: 1, minHeight: 0 }}>
               <CodeViewer
                 projectId={activeProject.id}
                 filePath={activeFile}
+                openFiles={openFiles}
                 content={fileContent}
                 annotations={fileAnnotations}
                 focusTarget={focusTarget}
@@ -1042,6 +1173,8 @@ export function App() {
                 canGoBack={navState.index > 0}
                 canGoForward={navState.index < navState.stack.length - 1}
                 trail={trail}
+                onSelectTab={(fp) => void loadFile(activeProject.id, fp, undefined, undefined, false)}
+                onCloseTab={handleCloseTab}
                 onGoBack={() => void handleGoBack()}
                 onGoForward={() => void handleGoForward()}
                 onJumpTrail={handleJumpTrail}
@@ -1060,8 +1193,12 @@ export function App() {
                 onAnnotateSelection={(sel) => void handleAnnotateSelection(sel)}
                 onAskSelection={(sel) => {
                   setSelection(sel);
-                  const ta = document.querySelector<HTMLTextAreaElement>('.qa-composer textarea');
-                  ta?.focus();
+                  setRightOpen(true);
+                  setRightTab('qa');
+                  window.setTimeout(() => {
+                    const ta = document.querySelector<HTMLTextAreaElement>('.qa-composer textarea');
+                    ta?.focus();
+                  }, 50);
                 }}
                 onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 onPinAnnotation={async (payload) => {
@@ -1090,52 +1227,96 @@ export function App() {
           </section>
 
           {/* Right Pane: Selection Q&A + File Annotations + Mermaid Diagrams */}
-          <section className="pane pane-right">
-            <QaDrawer
-              activeTab={rightTab}
-              onTabChange={setRightTab}
-              diagramCount={diagrams.length}
-              diagramSlot={
-                <DiagramPanel
-                  diagrams={diagrams}
-                  fileGuides={fileGuides}
+          {rightOpen && (
+            <>
+              <div
+                className={`resize-handle ${draggingSide === 'right' ? 'dragging' : ''}`}
+                onMouseDown={() => setDraggingSide('right')}
+                title="拖拽调整右侧栏宽度"
+              />
+              <section className="pane pane-right" style={{ width: rightWidth }}>
+                <QaDrawer
+                  activeTab={rightTab}
+                  onTabChange={setRightTab}
+                  diagramCount={diagrams.length}
+                  diagramSlot={
+                    <DiagramPanel
+                      diagrams={diagrams}
+                      fileGuides={fileGuides}
+                      activeFile={activeFile}
+                      generating={generatingDiagram}
+                      genStatus={diagramStatus}
+                      onCreateDepGraph={(o) => void handleCreateDepGraph(o)}
+                      onGenerateAiDiagram={(o) => void handleGenerateAiDiagram(o)}
+                      onDeleteDiagram={(id) => void handleDeleteDiagram(id)}
+                      onJumpToLink={handleJumpDiagramLink}
+                    />
+                  }
                   activeFile={activeFile}
-                  generating={generatingDiagram}
-                  genStatus={diagramStatus}
-                  onCreateDepGraph={(o) => void handleCreateDepGraph(o)}
-                  onGenerateAiDiagram={(o) => void handleGenerateAiDiagram(o)}
-                  onDeleteDiagram={(id) => void handleDeleteDiagram(id)}
-                  onJumpToLink={handleJumpDiagramLink}
+                  selection={selection}
+                  model={model}
+                  onModelChange={setModel}
+                  qaMessages={qaMessages}
+                  fileAnnotations={fileAnnotations}
+                  streamingText={streamingText}
+                  streamingStatus={streamingStatus}
+                  asking={asking}
+                  onAsk={(q) => void handleAsk(q)}
+                  onCancelAsk={() => askAbortRef.current?.abort()}
+                  onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
+                  onJumpToLine={(ln) => triggerFocus(ln)}
+                  onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 />
-              }
-              activeFile={activeFile}
-              selection={selection}
-              model={model}
-              onModelChange={setModel}
-              qaMessages={qaMessages}
-              fileAnnotations={fileAnnotations}
-              streamingText={streamingText}
-              streamingStatus={streamingStatus}
-              asking={asking}
-              onAsk={(q) => void handleAsk(q)}
-              onCancelAsk={() => askAbortRef.current?.abort()}
-              onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
-              onJumpToLine={(ln) => triggerFocus(ln)}
-              onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-            />
-          </section>
+              </section>
+            </>
+          )}
         </main>
       ) : (
-        <div
-          style={{
-            flex: 1,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: 'var(--text-muted)',
-          }}
-        >
-          在顶部输入本地代码目录并点击“打开项目”即可开始。
+        <div className="empty-state" style={{ flex: 1 }}>
+          <div className="brand-icon" style={{ width: 52, height: 52, borderRadius: 14 }}>
+            <BookOpen size={26} color="#60a5fa" />
+          </div>
+          <div style={{ fontSize: 17, fontWeight: 650, color: 'var(--text)' }}>
+            欢迎使用 AI Code Reader
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
+            输入本地代码仓库路径，开始只读源码伴读、Pyright 定义跳转、行内虚拟注释与 Mermaid 可视化。
+          </div>
+          <form onSubmit={handleOpenRepo} style={{ display: 'flex', gap: 8, width: 'min(480px, 100%)', marginTop: 4 }}>
+            <input
+              className="input"
+              style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12.5, padding: '8px 12px' }}
+              value={repoPathInput}
+              onChange={(e) => setRepoPathInput(e.target.value)}
+              placeholder="输入本地代码仓库绝对路径，如 /path/to/repo"
+            />
+            <button className="btn btn-primary" type="submit" style={{ padding: '8px 14px' }}>
+              <FolderGit2 size={14} />
+              打开项目
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Floating Toast Stack */}
+      {(noticeBanner || errorBanner) && (
+        <div className="toast-stack">
+          {noticeBanner && (
+            <div className="toast toast-success">
+              <span>{noticeBanner}</span>
+              <button type="button" className="btn-ghost" onClick={() => setNoticeBanner(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {errorBanner && (
+            <div className="toast toast-error">
+              <span>{errorBanner}</span>
+              <button type="button" className="btn-ghost" onClick={() => setErrorBanner(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

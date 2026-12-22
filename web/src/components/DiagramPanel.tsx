@@ -270,7 +270,7 @@ export function DiagramPanel({
             style={{ justifyContent: 'center', fontSize: 12 }}
             disabled={generating || !topic.trim()}
           >
-            {generating ? <Loader2 size={13} /> : <Sparkles size={13} />}
+            {generating ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
             {generating ? genStatus || 'agy 绘制中...' : '生成语义图表 (agy + MCP)'}
           </button>
         </form>
