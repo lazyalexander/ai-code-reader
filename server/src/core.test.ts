@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { hashSnippet } from './db.js';
+import { hashSnippet, ReaderDatabase } from './db.js';
 import { reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import {
   buildDeterministicDepDiagram,
@@ -119,5 +119,40 @@ describe('pyAnalyzer ordering & Mermaid dep graph', () => {
     assert.ok(diagram.mermaidCode.startsWith('flowchart TD'));
     assert.ok(diagram.edgeCount >= 4);
     assert.equal(diagram.nodeLinks.N1.filePath, 'pkg/entry.py');
+  });
+});
+
+describe('ReaderDatabase.updateAnnotationContent', () => {
+  it('updates title and content while preserving anchor hash and snippet', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-db-'));
+    try {
+      const dbPath = path.join(tmpDir, 'study.db');
+      const db = new ReaderDatabase(dbPath);
+      const project = db.upsertProject(tmpDir, 'demo');
+      const ann = db.upsertAnnotation({
+        projectId: project.id,
+        filePath: 'a.py',
+        startLine: 2,
+        endLine: 4,
+        codeSnippet: 'x = 1\ny = 2',
+        title: 'Old',
+        contentMd: 'Old body',
+        sourceType: 'user_note',
+      });
+
+      const updated = db.updateAnnotationContent(ann.id, {
+        title: 'New',
+        contentMd: 'New body',
+      });
+      assert.ok(updated);
+      assert.equal(updated.title, 'New');
+      assert.equal(updated.contentMd, 'New body');
+      assert.equal(updated.codeHash, ann.codeHash);
+      assert.equal(updated.codeSnippet, ann.codeSnippet);
+      assert.equal(updated.sourceType, 'user_note');
+      assert.equal(db.updateAnnotationContent('non-existent', { title: 'X' }), null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

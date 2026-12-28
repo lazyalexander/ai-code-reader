@@ -149,6 +149,17 @@ export const api = {
     });
   },
 
+  updateAnnotation(
+    id: string,
+    payload: { title?: string; contentMd?: string }
+  ): Promise<{ annotation: Annotation }> {
+    return requestJson(`/api/annotations/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
   deleteAnnotation(id: string): Promise<{ deleted: boolean }> {
     return requestJson(`/api/annotations/${id}`, { method: 'DELETE' });
   },

@@ -102,6 +102,8 @@ export function App() {
   const [diagramStatus, setDiagramStatus] = useState<string | null>(null);
   const [suggestedEntries, setSuggestedEntries] = useState<string[]>([]);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const annotationsRef = useRef<Annotation[]>([]);
+  annotationsRef.current = annotations;
   const [qaMessages, setQaMessages] = useState<QaMessage[]>([]);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
 
@@ -314,7 +316,10 @@ export function App() {
             const idx = prev.findIndex((a) => a.id === ev.annotation.id);
             if (idx >= 0) {
               const copy = [...prev];
-              copy[idx] = ev.annotation;
+              copy[idx] = {
+                ...ev.annotation,
+                anchorStatus: ev.annotation.anchorStatus ?? prev[idx].anchorStatus,
+              };
               return copy;
             }
             return [...prev, ev.annotation];
@@ -606,13 +611,62 @@ export function App() {
     }
   };
 
-  const handleDeleteAnnotation = useCallback(async (id: string) => {
-    try {
-      await api.deleteAnnotation(id);
-    } catch (err) {
-      setErrorBanner((err as Error).message);
-    }
-  }, []);
+  const handleUpdateAnnotation = useCallback(
+    async (id: string, patch: { title: string; contentMd: string }) => {
+      try {
+        const res = await api.updateAnnotation(id, patch);
+        setAnnotations((prev) =>
+          prev.map((a) =>
+            a.id === res.annotation.id
+              ? { ...res.annotation, anchorStatus: a.anchorStatus }
+              : a
+          )
+        );
+        notify('注释已更新');
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+        throw err;
+      }
+    },
+    [notify]
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (id: string) => {
+      const target = annotationsRef.current.find((a) => a.id === id) ?? null;
+      try {
+        await api.deleteAnnotation(id);
+        setAnnotations((prev) => prev.filter((a) => a.id !== id));
+        if (target) {
+          notify(
+            `已删除注释「${target.title}」`,
+            {
+              label: '撤销',
+              onClick: () => {
+                void api
+                  .createAnnotation(target.projectId, {
+                    filePath: target.filePath,
+                    symbolName: target.symbolName,
+                    startLine: target.startLine,
+                    endLine: target.endLine,
+                    codeSnippet: target.codeSnippet,
+                    title: target.title,
+                    contentMd: target.contentMd,
+                    sourceType: target.sourceType,
+                  })
+                  .then(() => notify(`已恢复注释「${target.title}」`))
+                  .catch((err: Error) => setErrorBanner(err.message));
+              },
+            },
+            6000
+          );
+        }
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+      }
+    },
+    [notify]
+  );
 
   const handleComputeGuide = async (opts: {
     mode: GuideMode;
@@ -1251,11 +1305,15 @@ export function App() {
                   }, 50);
                 }}
                 onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+                onUpdateAnnotation={handleUpdateAnnotation}
                 onPinAnnotation={async (payload) => {
                   await api.createAnnotation(activeProject.id, {
                     ...payload,
-                    sourceType: 'from_qa',
+                    sourceType: payload.sourceType ?? 'from_qa',
                   });
+                  notify(
+                    payload.sourceType === 'user_note' ? '已保存行内笔记' : '已固定为行内注释'
+                  );
                 }}
               />
             </div>
@@ -1315,6 +1373,7 @@ export function App() {
                   onCancelAsk={() => askAbortRef.current?.abort()}
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
                   onJumpToLine={(ln) => triggerFocus(ln)}
+                  onUpdateAnnotation={handleUpdateAnnotation}
                   onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 />
               </section>

@@ -1,4 +1,4 @@
-import { BookmarkPlus, Loader2, Send, Square, Trash2 } from 'lucide-react';
+import { BookmarkPlus, Loader2, Pencil, Send, Square, Trash2 } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import Markdown from 'react-markdown';
 import type { Annotation, QaMessage } from '../types';
@@ -24,6 +24,7 @@ interface QaDrawerProps {
   onCancelAsk: () => void;
   onPromoteQaToAnnotation: (qa: QaMessage) => void;
   onJumpToLine: (line: number) => void;
+  onUpdateAnnotation: (id: string, patch: { title: string; contentMd: string }) => Promise<void>;
   onDeleteAnnotation: (id: string) => void;
 }
 
@@ -53,9 +54,41 @@ export function QaDrawer({
   onCancelAsk,
   onPromoteQaToAnnotation,
   onJumpToLine,
+  onUpdateAnnotation,
   onDeleteAnnotation,
 }: QaDrawerProps) {
   const [question, setQuestion] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editBody, setEditBody] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const startEdit = (ann: Annotation) => {
+    setEditingId(ann.id);
+    setEditTitle(ann.title);
+    setEditBody(ann.contentMd);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditTitle('');
+    setEditBody('');
+  };
+
+  const saveEdit = async (ann: Annotation) => {
+    const trimmedBody = editBody.trim();
+    if (!trimmedBody || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await onUpdateAnnotation(ann.id, {
+        title: editTitle.trim() || ann.title,
+        contentMd: trimmedBody,
+      });
+      cancelEdit();
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -235,47 +268,154 @@ export function QaDrawer({
         <div className="pane-body">
           {fileAnnotations.length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>
-              当前文件暂无虚拟注释。在代码区框选几行并点击“生成行内注释”即可添加。
+              当前文件暂无虚拟注释。框选代码 → 写笔记，或生成行内注释即可添加。
             </div>
           ) : (
-            fileAnnotations.map((ann) => (
-              <div
-                key={ann.id}
-                className="step-card"
-                onClick={() => onJumpToLine(ann.startLine)}
-              >
+            fileAnnotations.map((ann) => {
+              const isEditing = editingId === ann.id;
+              const badgeLabel =
+                ann.sourceType === 'from_qa' ? 'Q&A' : ann.sourceType === 'user_note' ? '笔记' : 'AI';
+              const badgeStyle =
+                ann.sourceType === 'user_note'
+                  ? { background: 'rgba(52, 211, 153, 0.2)', color: '#6ee7b7' }
+                  : { background: 'rgba(88, 166, 255, 0.2)', color: '#79c0ff' };
+
+              return (
                 <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                    marginBottom: 4,
+                  key={ann.id}
+                  className="step-card"
+                  onClick={() => {
+                    if (!isEditing) onJumpToLine(ann.startLine);
                   }}
                 >
-                  <span style={{ fontWeight: 600 }}>{ann.title}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)' }}>
-                      L{ann.startLine}-{ann.endLine}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      title="删除注释"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteAnnotation(ann.id);
-                      }}
-                    >
-                      <Trash2 size={13} color="var(--red)" />
-                    </button>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      marginBottom: 4,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span
+                        style={{
+                          ...badgeStyle,
+                          fontSize: 10,
+                          padding: '1px 5px',
+                          borderRadius: 4,
+                          fontWeight: 600,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {badgeLabel}
+                      </span>
+                      <span
+                        style={{
+                          fontWeight: 600,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {ann.title}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)' }}>
+                        L{ann.startLine}-{ann.endLine}
+                      </span>
+                      {!isEditing && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="编辑注释"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startEdit(ann);
+                          }}
+                        >
+                          <Pencil size={13} color="var(--text-secondary)" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="删除注释"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteAnnotation(ann.id);
+                        }}
+                      >
+                        <Trash2 size={13} color="var(--red)" />
+                      </button>
+                    </div>
                   </div>
+                  {isEditing ? (
+                    <div
+                      style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        className="input"
+                        style={{ width: '100%', fontSize: 12 }}
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            void saveEdit(ann);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelEdit();
+                          }
+                        }}
+                      />
+                      <textarea
+                        autoFocus
+                        className="textarea"
+                        style={{ minHeight: 84, fontSize: 12 }}
+                        value={editBody}
+                        onChange={(e) => setEditBody(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            void saveEdit(ann);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelEdit();
+                          }
+                        }}
+                      />
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ fontSize: 11, padding: '2px 8px' }}
+                          onClick={cancelEdit}
+                          disabled={savingEdit}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ fontSize: 11, padding: '2px 8px' }}
+                          onClick={() => void saveEdit(ann)}
+                          disabled={savingEdit || !editBody.trim()}
+                        >
+                          {savingEdit ? '保存中...' : '保存'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="markdown-body" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+                      <Markdown>{ann.contentMd}</Markdown>
+                    </div>
+                  )}
                 </div>
-                <div className="markdown-body" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-                  <Markdown>{ann.contentMd}</Markdown>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

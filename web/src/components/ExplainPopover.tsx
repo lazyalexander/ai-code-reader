@@ -1,4 +1,4 @@
-import { BookmarkPlus, Loader2, Send, Sparkles, Square, X } from 'lucide-react';
+import { BookmarkPlus, Loader2, PencilLine, Send, Sparkles, Square, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { api, type ExplainPreset } from '../api';
@@ -15,6 +15,7 @@ interface ExplainPopoverProps {
   selection: CodeSelection;
   anchor: { top: number; left: number };
   annotating?: boolean;
+  noteTriggerSeq?: number;
   onExpandChange?: (expanded: boolean) => void;
   onAnnotateSelection?: (sel: CodeSelection) => void;
   onPinAnnotation: (payload: {
@@ -24,6 +25,7 @@ interface ExplainPopoverProps {
     codeSnippet: string;
     title: string;
     contentMd: string;
+    sourceType?: 'ai_generated' | 'from_qa' | 'user_note';
   }) => Promise<void>;
   onClose: () => void;
 }
@@ -47,12 +49,18 @@ export function ExplainPopover({
   selection,
   anchor,
   annotating,
+  noteTriggerSeq,
   onExpandChange,
   onAnnotateSelection,
   onPinAnnotation,
   onClose,
 }: ExplainPopoverProps) {
   const [expanded, setExpanded] = useState(false);
+  const [mode, setMode] = useState<'explain' | 'note'>('explain');
+  const defaultNoteTitle = `L${selection.startLine}-${selection.endLine} 笔记`;
+  const [noteTitle, setNoteTitle] = useState(defaultNoteTitle);
+  const [noteBody, setNoteBody] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
 
   const updateExpanded = (val: boolean) => {
     setExpanded(val);
@@ -79,8 +87,22 @@ export function ExplainPopover({
       setTurns([]);
       setError(null);
       setPinnedIdx({});
+      setMode('explain');
+      setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+      setNoteBody('');
     }
-  }, [selKey, expanded]);
+  }, [selKey, expanded, selection.startLine, selection.endLine]);
+
+  useEffect(() => {
+    if (noteTriggerSeq && noteTriggerSeq > 0) {
+      setMode('note');
+      setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+      setNoteBody('');
+      setError(null);
+      updateExpanded(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noteTriggerSeq]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -185,8 +207,32 @@ export function ExplainPopover({
       codeSnippet: selection.selectedText,
       title: turn.q.slice(0, 42),
       contentMd: turn.a,
+      sourceType: 'from_qa',
     });
     setPinnedIdx((prev) => ({ ...prev, [idx]: true }));
+  };
+
+  const handleSaveNote = async () => {
+    const trimmedBody = noteBody.trim();
+    if (!trimmedBody || savingNote) return;
+    setSavingNote(true);
+    setError(null);
+    try {
+      await onPinAnnotation({
+        filePath: selection.filePath,
+        startLine: selection.startLine,
+        endLine: selection.endLine,
+        codeSnippet: selection.selectedText,
+        title: noteTitle.trim() || `L${selection.startLine}-${selection.endLine} 笔记`,
+        contentMd: trimmedBody,
+        sourceType: 'user_note',
+      });
+      onClose();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingNote(false);
+    }
   };
 
   if (!expanded) {
@@ -208,7 +254,10 @@ export function ExplainPopover({
             key={p.id}
             type="button"
             className="explain-chip"
-            onClick={() => void runExplain(p.id)}
+            onClick={() => {
+              setMode('explain');
+              void runExplain(p.id);
+            }}
           >
             {p.label}
           </button>
@@ -216,9 +265,27 @@ export function ExplainPopover({
         <button
           type="button"
           className="explain-chip"
-          onClick={() => updateExpanded(true)}
+          onClick={() => {
+            setMode('explain');
+            updateExpanded(true);
+          }}
         >
           自由提问...
+        </button>
+        <button
+          type="button"
+          className="explain-chip"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+          onClick={() => {
+            setMode('note');
+            setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+            setNoteBody('');
+            setError(null);
+            updateExpanded(true);
+          }}
+        >
+          <PencilLine size={11} />
+          写笔记
         </button>
         {onAnnotateSelection && (
           <button
@@ -230,6 +297,110 @@ export function ExplainPopover({
             {annotating ? '加注中...' : '生成行内注释'}
           </button>
         )}
+      </div>
+    );
+  }
+
+  if (mode === 'note') {
+    return (
+      <div
+        className="explain-popover"
+        style={{
+          top: `${Math.max(8, anchor.top)}px`,
+          left: `${Math.max(12, anchor.left)}px`,
+        }}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="explain-popover-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <PencilLine size={14} color="#6ee7b7" />
+            <span
+              style={{
+                fontFamily: 'var(--font-mono)',
+                fontSize: 11.5,
+                color: 'var(--text)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={`${selection.filePath}:${selection.startLine}-${selection.endLine}`}
+            >
+              写笔记 · {selection.filePath.split('/').pop()}:L{selection.startLine}-{selection.endLine}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ fontSize: 11, padding: '2px 7px' }}
+              onClick={() => setMode('explain')}
+            >
+              <Sparkles size={11} />
+              切换到 AI 解释
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              title="关闭 (Esc)"
+              onClick={onClose}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+        <div className="explain-popover-body" style={{ gap: 8 }}>
+          <input
+            className="input"
+            style={{ width: '100%', fontSize: 12.5 }}
+            placeholder="笔记标题"
+            value={noteTitle}
+            onChange={(e) => setNoteTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void handleSaveNote();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              }
+            }}
+          />
+          <textarea
+            autoFocus
+            className="textarea"
+            style={{ minHeight: 110, fontSize: 12.5 }}
+            placeholder="记录你的理解（支持 Markdown，Cmd/Ctrl + Enter 保存）"
+            value={noteBody}
+            onChange={(e) => setNoteBody(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void handleSaveNote();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              }
+            }}
+          />
+          {error && (
+            <div style={{ color: 'var(--red)', fontSize: 12 }}>
+              {error}
+            </div>
+          )}
+        </div>
+        <div className="explain-popover-footer" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn" onClick={onClose} disabled={savingNote}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={savingNote || !noteBody.trim()}
+            onClick={() => void handleSaveNote()}
+          >
+            {savingNote ? '保存中...' : '保存笔记'}
+          </button>
+        </div>
       </div>
     );
   }

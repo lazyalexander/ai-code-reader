@@ -11,6 +11,7 @@ import {
   FileCode2,
   GitFork,
   MessageSquarePlus,
+  PencilLine,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -104,6 +105,7 @@ interface CodeViewerProps {
   onAnnotateSelection: (sel: CodeSelection) => void;
   onAskSelection: (sel: CodeSelection) => void;
   onDeleteAnnotation: (id: string) => void;
+  onUpdateAnnotation: (id: string, patch: { title: string; contentMd: string }) => Promise<void>;
   onPinAnnotation: (payload: {
     filePath: string;
     startLine: number;
@@ -111,6 +113,7 @@ interface CodeViewerProps {
     codeSnippet: string;
     title: string;
     contentMd: string;
+    sourceType?: Annotation['sourceType'];
   }) => Promise<void>;
 }
 
@@ -186,6 +189,7 @@ export function CodeViewer({
   onAnnotateSelection,
   onAskSelection,
   onDeleteAnnotation,
+  onUpdateAnnotation,
   onPinAnnotation,
 }: CodeViewerProps) {
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -195,6 +199,9 @@ export function CodeViewer({
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [showTrail, setShowTrail] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const editDraftRef = useRef<{ id: string; title: string; contentMd: string } | null>(null);
+  const [noteTriggerSeq, setNoteTriggerSeq] = useState(0);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
   const [popoverAnchor, setPopoverAnchor] = useState<{ top: number; left: number } | null>(null);
@@ -216,6 +223,23 @@ export function CodeViewer({
   onFindRefsRef.current = onFindReferences;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const onUpdateAnnotationRef = useRef(onUpdateAnnotation);
+  onUpdateAnnotationRef.current = onUpdateAnnotation;
+
+  const openNoteComposer = (sel: CodeSelection, anchorOverride?: { top: number; left: number }) => {
+    setSelection(sel);
+    setLockedSelection(sel);
+    if (anchorOverride) {
+      setPopoverAnchor(anchorOverride);
+    } else if (!popoverAnchor) {
+      setPopoverAnchor({ top: 16, left: 24 });
+    }
+    setPopoverDismissed(false);
+    setExplainExpanded(true);
+    setNoteTriggerSeq((n) => n + 1);
+  };
+  const openNoteComposerRef = useRef(openNoteComposer);
+  openNoteComposerRef.current = openNoteComposer;
 
   const computeAnchor = (editor: monaco.editor.IStandaloneCodeEditor, sel: monaco.Selection) => {
     const startPos = editor.getScrolledVisiblePosition({
@@ -344,6 +368,31 @@ export function CodeViewer({
       run: () => triggerFindReferences(editor),
     });
 
+    editor.addAction({
+      id: 'codereader.addNote',
+      label: 'CodeReader: 添加行内笔记',
+      contextMenuGroupId: 'navigation',
+      contextMenuOrder: 1.4,
+      run: () => {
+        const currentPath = filePathRef.current;
+        const model = editor.getModel();
+        const sel = editor.getSelection();
+        if (!currentPath || !model || !sel || sel.isEmpty()) {
+          onNotifyRef.current('请先框选需要记笔记的代码行');
+          return;
+        }
+        const text = model.getValueInRange(sel);
+        if (!text.trim()) return;
+        const next: CodeSelection = {
+          filePath: currentPath,
+          startLine: sel.startLineNumber,
+          endLine: sel.endLineNumber,
+          selectedText: text,
+        };
+        openNoteComposerRef.current(next, computeAnchor(editor, sel));
+      },
+    });
+
     editor.onMouseDown(() => {
       isMouseDownRef.current = true;
       if (settleTimerRef.current) {
@@ -399,6 +448,8 @@ export function CodeViewer({
     setExplainExpanded(false);
     setPopoverAnchor(null);
     setPopoverDismissed(false);
+    setEditingId(null);
+    editDraftRef.current = null;
     onSelectionChange(null);
   }, [filePath]);
 
@@ -553,12 +604,17 @@ export function CodeViewer({
       viewZoneIdsRef.current = [];
 
       for (const ann of annotations) {
-        const isCollapsed = !!collapsedIds[ann.id];
+        const isEditing = editingId === ann.id;
+        const isCollapsed = !isEditing && !!collapsedIds[ann.id];
         const wrapper = document.createElement('div');
         wrapper.className = 'codereader-viewzone';
 
         const card = document.createElement('div');
         card.className = 'codereader-note-card';
+        if (ann.sourceType === 'user_note') {
+          card.style.borderLeftColor = '#34d399';
+          card.style.borderColor = 'rgba(52, 211, 153, 0.32)';
+        }
 
         const header = document.createElement('div');
         header.style.display = 'flex';
@@ -578,8 +634,13 @@ export function CodeViewer({
         badge.style.fontSize = '10px';
         badge.style.padding = '1px 5px';
         badge.style.borderRadius = '4px';
-        badge.style.background = 'rgba(88, 166, 255, 0.2)';
-        badge.style.color = '#79c0ff';
+        if (ann.sourceType === 'user_note') {
+          badge.style.background = 'rgba(52, 211, 153, 0.2)';
+          badge.style.color = '#6ee7b7';
+        } else {
+          badge.style.background = 'rgba(88, 166, 255, 0.2)';
+          badge.style.color = '#79c0ff';
+        }
         badge.style.fontWeight = '600';
 
         const titleEl = document.createElement('strong');
@@ -615,58 +676,198 @@ export function CodeViewer({
         actions.style.alignItems = 'center';
         actions.style.gap = '6px';
 
-        const toggleBtn = document.createElement('button');
-        toggleBtn.type = 'button';
-        toggleBtn.textContent = isCollapsed ? '展开' : '收起';
-        toggleBtn.style.background = 'transparent';
-        toggleBtn.style.border = '1px solid #30363d';
-        toggleBtn.style.borderRadius = '4px';
-        toggleBtn.style.color = '#8b949e';
-        toggleBtn.style.fontSize = '11px';
-        toggleBtn.style.padding = '1px 6px';
-        toggleBtn.style.cursor = 'pointer';
-        toggleBtn.addEventListener('mousedown', (e) => e.stopPropagation());
-        toggleBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          setCollapsedIds((prev) => ({ ...prev, [ann.id]: !prev[ann.id] }));
-        });
+        if (!isEditing) {
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.textContent = isCollapsed ? '展开' : '收起';
+          toggleBtn.style.background = 'transparent';
+          toggleBtn.style.border = '1px solid #30363d';
+          toggleBtn.style.borderRadius = '4px';
+          toggleBtn.style.color = '#8b949e';
+          toggleBtn.style.fontSize = '11px';
+          toggleBtn.style.padding = '1px 6px';
+          toggleBtn.style.cursor = 'pointer';
+          toggleBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+          toggleBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            setCollapsedIds((prev) => ({ ...prev, [ann.id]: !prev[ann.id] }));
+          });
 
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.textContent = '删除';
-        delBtn.style.background = 'transparent';
-        delBtn.style.border = '1px solid #30363d';
-        delBtn.style.borderRadius = '4px';
-        delBtn.style.color = '#f85149';
-        delBtn.style.fontSize = '11px';
-        delBtn.style.padding = '1px 6px';
-        delBtn.style.cursor = 'pointer';
-        delBtn.addEventListener('mousedown', (e) => e.stopPropagation());
-        delBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          onDeleteAnnotation(ann.id);
-        });
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.textContent = '编辑';
+          editBtn.style.background = 'transparent';
+          editBtn.style.border = '1px solid #30363d';
+          editBtn.style.borderRadius = '4px';
+          editBtn.style.color = '#93c5fd';
+          editBtn.style.fontSize = '11px';
+          editBtn.style.padding = '1px 6px';
+          editBtn.style.cursor = 'pointer';
+          editBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+          editBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            editDraftRef.current = { id: ann.id, title: ann.title, contentMd: ann.contentMd };
+            setCollapsedIds((prev) => ({ ...prev, [ann.id]: false }));
+            setEditingId(ann.id);
+          });
 
-        actions.appendChild(toggleBtn);
-        actions.appendChild(delBtn);
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.textContent = '删除';
+          delBtn.style.background = 'transparent';
+          delBtn.style.border = '1px solid #30363d';
+          delBtn.style.borderRadius = '4px';
+          delBtn.style.color = '#f85149';
+          delBtn.style.fontSize = '11px';
+          delBtn.style.padding = '1px 6px';
+          delBtn.style.cursor = 'pointer';
+          delBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+          delBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onDeleteAnnotation(ann.id);
+          });
+
+          actions.appendChild(toggleBtn);
+          actions.appendChild(editBtn);
+          actions.appendChild(delBtn);
+        }
         header.appendChild(left);
         header.appendChild(actions);
         card.appendChild(header);
 
-        if (!isCollapsed) {
+        let estimatedHeight = isCollapsed ? 44 : 100;
+
+        if (isEditing) {
+          const draft =
+            editDraftRef.current && editDraftRef.current.id === ann.id
+              ? editDraftRef.current
+              : { id: ann.id, title: ann.title, contentMd: ann.contentMd };
+          editDraftRef.current = draft;
+
+          const formWrap = document.createElement('div');
+          formWrap.style.marginTop = '7px';
+          formWrap.style.display = 'flex';
+          formWrap.style.flexDirection = 'column';
+          formWrap.style.gap = '6px';
+
+          const stopAll = (el: HTMLElement) => {
+            for (const evName of ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'paste', 'cut', 'copy']) {
+              el.addEventListener(evName, (ev) => ev.stopPropagation());
+            }
+          };
+
+          const titleInput = document.createElement('input');
+          titleInput.type = 'text';
+          titleInput.className = 'input';
+          titleInput.value = draft.title;
+          titleInput.placeholder = '标题';
+          titleInput.style.width = '100%';
+          titleInput.style.fontSize = '12px';
+          stopAll(titleInput);
+
+          const bodyTextarea = document.createElement('textarea');
+          bodyTextarea.className = 'textarea';
+          bodyTextarea.value = draft.contentMd;
+          bodyTextarea.placeholder = '注释正文（支持 Markdown，Cmd/Ctrl + Enter 保存）';
+          bodyTextarea.style.width = '100%';
+          bodyTextarea.style.minHeight = '76px';
+          bodyTextarea.style.fontSize = '12px';
+          bodyTextarea.style.boxSizing = 'border-box';
+          stopAll(bodyTextarea);
+
+          const doCancel = () => {
+            editDraftRef.current = null;
+            setEditingId(null);
+          };
+
+          const doSave = async () => {
+            const nextBody = bodyTextarea.value.trim();
+            if (!nextBody) return;
+            const nextTitle = titleInput.value.trim() || ann.title;
+            try {
+              await onUpdateAnnotationRef.current(ann.id, { title: nextTitle, contentMd: nextBody });
+              editDraftRef.current = null;
+              setEditingId(null);
+            } catch {
+              // Error banner is handled by parent
+            }
+          };
+
+          titleInput.addEventListener('input', () => {
+            if (editDraftRef.current && editDraftRef.current.id === ann.id) {
+              editDraftRef.current.title = titleInput.value;
+            }
+          });
+          bodyTextarea.addEventListener('input', () => {
+            if (editDraftRef.current && editDraftRef.current.id === ann.id) {
+              editDraftRef.current.contentMd = bodyTextarea.value;
+            }
+          });
+
+          const onKey = (ev: KeyboardEvent) => {
+            if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+              ev.preventDefault();
+              void doSave();
+            } else if (ev.key === 'Escape') {
+              ev.preventDefault();
+              doCancel();
+            }
+          };
+          titleInput.addEventListener('keydown', onKey);
+          bodyTextarea.addEventListener('keydown', onKey);
+
+          const btnRow = document.createElement('div');
+          btnRow.style.display = 'flex';
+          btnRow.style.justifyContent = 'flex-end';
+          btnRow.style.gap = '6px';
+
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn';
+          cancelBtn.textContent = '取消';
+          cancelBtn.style.fontSize = '11px';
+          cancelBtn.style.padding = '3px 9px';
+          cancelBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+          cancelBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            doCancel();
+          });
+
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'btn btn-primary';
+          saveBtn.textContent = '保存';
+          saveBtn.style.fontSize = '11px';
+          saveBtn.style.padding = '3px 9px';
+          saveBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+          saveBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void doSave();
+          });
+
+          btnRow.appendChild(cancelBtn);
+          btnRow.appendChild(saveBtn);
+          formWrap.appendChild(titleInput);
+          formWrap.appendChild(bodyTextarea);
+          formWrap.appendChild(btnRow);
+          card.appendChild(formWrap);
+
+          estimatedHeight = 196;
+        } else if (!isCollapsed) {
           const body = document.createElement('div');
           body.style.marginTop = '5px';
           body.style.color = '#c9d1d9';
           body.innerHTML = renderSimpleMdHtml(ann.contentMd);
           card.appendChild(body);
+
+          const lineCountEstimate = Math.max(
+            2,
+            Math.ceil(ann.contentMd.length / 58) + ann.contentMd.split('\n').length
+          );
+          estimatedHeight = Math.min(260, 48 + lineCountEstimate * 18);
         }
 
         wrapper.appendChild(card);
-
-        const lineCountEstimate = isCollapsed
-          ? 1
-          : Math.max(2, Math.ceil(ann.contentMd.length / 58) + ann.contentMd.split('\n').length);
-        const estimatedHeight = isCollapsed ? 44 : Math.min(260, 48 + lineCountEstimate * 18);
 
         const zoneId = accessor.addZone({
           afterLineNumber: ann.endLine,
@@ -701,7 +902,7 @@ export function CodeViewer({
     });
 
     return () => cancelAnimationFrame(rafId);
-  }, [filePath, content, annotations, showAnnotations, collapsedIds, onDeleteAnnotation]);
+  }, [filePath, content, annotations, showAnnotations, collapsedIds, editingId, onDeleteAnnotation]);
 
   // Close trail popover on Esc or outside click
   useEffect(() => {
@@ -831,6 +1032,15 @@ export function CodeViewer({
               </span>
               <button
                 type="button"
+                className="btn"
+                style={{ padding: '3px 8px', fontSize: 12 }}
+                onClick={() => openNoteComposer(selection)}
+              >
+                <PencilLine size={13} />
+                写笔记
+              </button>
+              <button
+                type="button"
                 className="btn btn-primary"
                 style={{ padding: '3px 8px', fontSize: 12 }}
                 disabled={annotating}
@@ -903,6 +1113,7 @@ export function CodeViewer({
                 selection={(explainExpanded && lockedSelection) ? lockedSelection : selection!}
                 anchor={popoverAnchor}
                 annotating={annotating}
+                noteTriggerSeq={noteTriggerSeq}
                 onAnnotateSelection={onAnnotateSelection}
                 onExpandChange={(exp) => {
                   setExplainExpanded(exp);

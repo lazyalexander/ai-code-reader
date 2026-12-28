@@ -284,6 +284,20 @@ export class ReaderDatabase {
     return this.getAnnotation(id);
   }
 
+  updateAnnotationContent(
+    id: string,
+    patch: { title?: string; contentMd?: string }
+  ): Annotation | null {
+    const existing = this.getAnnotation(id);
+    if (!existing) return null;
+    const nextTitle = patch.title !== undefined ? patch.title : existing.title;
+    const nextContent = patch.contentMd !== undefined ? patch.contentMd : existing.contentMd;
+    this.db
+      .prepare('UPDATE annotations SET title = ?, content_md = ?, updated_at = ? WHERE id = ?')
+      .run(nextTitle, nextContent, nowIso(), id);
+    return this.getAnnotation(id);
+  }
+
   // --- Reading Trail ---
 
   addTrailEntry(input: {

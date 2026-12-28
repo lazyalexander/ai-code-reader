@@ -475,6 +475,29 @@ app.post('/api/projects/:id/annotations', (req, res) => {
   res.json({ annotation });
 });
 
+app.patch('/api/annotations/:id', (req, res) => {
+  const schema = z
+    .object({
+      title: z.string().trim().min(1).optional(),
+      contentMd: z.string().trim().min(1).optional(),
+    })
+    .refine((d) => d.title !== undefined || d.contentMd !== undefined, {
+      message: 'title or contentMd is required',
+    });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const annotation = db.updateAnnotationContent(req.params.id, parsed.data);
+  if (!annotation) {
+    res.status(404).json({ error: 'Annotation not found' });
+    return;
+  }
+  eventBus.emit({ type: 'annotation_upserted', projectId: annotation.projectId, annotation });
+  res.json({ annotation });
+});
+
 app.delete('/api/annotations/:id', (req, res) => {
   const result = db.deleteAnnotation(req.params.id);
   if (!result.deleted) {
