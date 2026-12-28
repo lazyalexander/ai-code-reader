@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { hashSnippet, ReaderDatabase } from './db.js';
-import { reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import { listAllFiles, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import {
   buildDeterministicDepDiagram,
   computeFileReadingOrder,
@@ -36,6 +36,27 @@ describe('fsReader security & validation', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
       fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('listAllFiles returns project files and skips ignored directories', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-files-'));
+    try {
+      fs.mkdirSync(path.join(tmpRoot, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'node_modules/pkg'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, 'README.md'), '# hi', 'utf8');
+      fs.writeFileSync(path.join(tmpRoot, 'src/app.py'), 'print(1)', 'utf8');
+      fs.writeFileSync(path.join(tmpRoot, 'node_modules/pkg/index.js'), '', 'utf8');
+      fs.writeFileSync(path.join(tmpRoot, '.git/config'), '', 'utf8');
+
+      const files = listAllFiles(tmpRoot);
+      assert.ok(files.includes('README.md'));
+      assert.ok(files.includes('src/app.py'));
+      assert.ok(!files.some((f) => f.includes('node_modules')));
+      assert.ok(!files.some((f) => f.includes('.git')));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

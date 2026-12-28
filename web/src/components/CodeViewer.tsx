@@ -9,17 +9,20 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FoldVertical,
   GitFork,
+  LayoutDashboard,
   MessageSquarePlus,
   PencilLine,
   Sparkles,
+  UnfoldVertical,
   X,
 } from 'lucide-react';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
 import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { Annotation, LspLocation, ReadingTrailEntry } from '../types';
 import { ExplainPopover } from './ExplainPopover';
@@ -92,6 +95,13 @@ interface CodeViewerProps {
   canGoBack: boolean;
   canGoForward: boolean;
   trail: ReadingTrailEntry[];
+  fastModel: string;
+  onFastModelChange: (model: string) => void;
+  customModels: string[];
+  onAddCustomModel: (model: string) => void;
+  showOverview?: boolean;
+  overviewSlot?: ReactNode;
+  onOpenOverview?: () => void;
   onSelectTab: (filePath: string) => void;
   onCloseTab: (filePath: string) => void;
   onGoBack: () => void;
@@ -176,6 +186,13 @@ export function CodeViewer({
   canGoBack,
   canGoForward,
   trail,
+  fastModel,
+  onFastModelChange,
+  customModels,
+  onAddCustomModel,
+  showOverview = false,
+  overviewSlot,
+  onOpenOverview,
   onSelectTab,
   onCloseTab,
   onGoBack,
@@ -199,10 +216,16 @@ export function CodeViewer({
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [showTrail, setShowTrail] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
+  const [expandedLongIds, setExpandedLongIds] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const editDraftRef = useRef<{ id: string; title: string; contentMd: string } | null>(null);
   const [noteTriggerSeq, setNoteTriggerSeq] = useState(0);
+  const [askTriggerSeq, setAskTriggerSeq] = useState(0);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
+  const selectionRef = useRef<CodeSelection | null>(null);
+  selectionRef.current = selection;
+  const onAskSelectionRef = useRef(onAskSelection);
+  onAskSelectionRef.current = onAskSelection;
   const [pillVisible, setPillVisible] = useState(false);
   const [popoverAnchor, setPopoverAnchor] = useState<{ top: number; left: number } | null>(null);
   const [popoverDismissed, setPopoverDismissed] = useState(false);
@@ -240,6 +263,65 @@ export function CodeViewer({
   };
   const openNoteComposerRef = useRef(openNoteComposer);
   openNoteComposerRef.current = openNoteComposer;
+
+  const openAskPopover = (sel: CodeSelection, anchorOverride?: { top: number; left: number }) => {
+    setSelection(sel);
+    setLockedSelection(sel);
+    if (anchorOverride) {
+      setPopoverAnchor(anchorOverride);
+    } else if (!popoverAnchor) {
+      setPopoverAnchor({ top: 16, left: 24 });
+    }
+    setPopoverDismissed(false);
+    setExplainExpanded(true);
+    setAskTriggerSeq((n) => n + 1);
+  };
+  const openAskPopoverRef = useRef(openAskPopover);
+  openAskPopoverRef.current = openAskPopover;
+
+  // Editor-scoped shortcuts: Option+A (toggle annotations), Cmd+K (explain/ask), Cmd+Shift+M (note)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const inEditable =
+        tag === 'INPUT' || tag === 'SELECT' || (tag === 'TEXTAREA' && !target?.classList.contains('inputarea'));
+      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyA') {
+        e.preventDefault();
+        setShowAnnotations((prev) => {
+          const next = !prev;
+          onNotifyRef.current(next ? '已显示行内注释' : '已隐藏行内注释');
+          return next;
+        });
+        return;
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'k') {
+        const sel = selectionRef.current;
+        e.preventDefault();
+        if (sel) {
+          openAskPopoverRef.current(sel);
+        } else if (filePathRef.current) {
+          onAskSelectionRef.current({
+            filePath: filePathRef.current,
+            startLine: 1,
+            endLine: 1,
+            selectedText: '',
+          });
+        }
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === 'm' && !inEditable) {
+        const sel = selectionRef.current;
+        if (sel) {
+          e.preventDefault();
+          openNoteComposerRef.current(sel);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const computeAnchor = (editor: monaco.editor.IStandaloneCodeEditor, sel: monaco.Selection) => {
     const startPos = editor.getScrolledVisiblePosition({
@@ -854,17 +936,59 @@ export function CodeViewer({
 
           estimatedHeight = 196;
         } else if (!isCollapsed) {
+          const isLong = ann.contentMd.length > 260 || ann.contentMd.split('\n').length > 6;
+          const isLongExpanded = !!expandedLongIds[ann.id];
+
           const body = document.createElement('div');
           body.style.marginTop = '5px';
           body.style.color = '#c9d1d9';
           body.innerHTML = renderSimpleMdHtml(ann.contentMd);
-          card.appendChild(body);
 
-          const lineCountEstimate = Math.max(
-            2,
-            Math.ceil(ann.contentMd.length / 58) + ann.contentMd.split('\n').length
-          );
-          estimatedHeight = Math.min(260, 48 + lineCountEstimate * 18);
+          if (isLong && !isLongExpanded) {
+            body.className = 'codereader-note-body-compact';
+            const fade = document.createElement('div');
+            fade.className = 'codereader-note-fade';
+            body.appendChild(fade);
+            card.appendChild(body);
+
+            const expandRow = document.createElement('div');
+            expandRow.style.marginTop = '4px';
+            const expandBtn = document.createElement('button');
+            expandBtn.type = 'button';
+            expandBtn.className = 'codereader-note-more-btn';
+            expandBtn.textContent = '展开全文';
+            expandBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+            expandBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              setExpandedLongIds((prev) => ({ ...prev, [ann.id]: true }));
+            });
+            expandRow.appendChild(expandBtn);
+            card.appendChild(expandRow);
+
+            estimatedHeight = 152;
+          } else {
+            card.appendChild(body);
+            if (isLong && isLongExpanded) {
+              const shrinkRow = document.createElement('div');
+              shrinkRow.style.marginTop = '4px';
+              const shrinkBtn = document.createElement('button');
+              shrinkBtn.type = 'button';
+              shrinkBtn.className = 'codereader-note-more-btn';
+              shrinkBtn.textContent = '收起全文';
+              shrinkBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+              shrinkBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setExpandedLongIds((prev) => ({ ...prev, [ann.id]: false }));
+              });
+              shrinkRow.appendChild(shrinkBtn);
+              card.appendChild(shrinkRow);
+            }
+            const lineCountEstimate = Math.max(
+              2,
+              Math.ceil(ann.contentMd.length / 58) + ann.contentMd.split('\n').length
+            );
+            estimatedHeight = Math.min(360, 56 + lineCountEstimate * 18);
+          }
         }
 
         wrapper.appendChild(card);
@@ -902,7 +1026,7 @@ export function CodeViewer({
     });
 
     return () => cancelAnimationFrame(rafId);
-  }, [filePath, content, annotations, showAnnotations, collapsedIds, editingId, onDeleteAnnotation]);
+  }, [filePath, content, annotations, showAnnotations, collapsedIds, expandedLongIds, editingId, onDeleteAnnotation]);
 
   // Close trail popover on Esc or outside click
   useEffect(() => {
@@ -920,39 +1044,66 @@ export function CodeViewer({
   }, [showTrail]);
 
   const pathSegments = filePath ? filePath.split('/') : [];
+  const allCollapsed = annotations.length > 0 && annotations.every((a) => !!collapsedIds[a.id]);
+  const showingOverview = showOverview || !filePath;
+
+  const handleToggleCollapseAll = () => {
+    if (allCollapsed) {
+      setCollapsedIds((prev) => {
+        const next = { ...prev };
+        for (const a of annotations) delete next[a.id];
+        return next;
+      });
+    } else {
+      setCollapsedIds((prev) => {
+        const next = { ...prev };
+        for (const a of annotations) next[a.id] = true;
+        return next;
+      });
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
-      {openFiles.length > 0 && (
-        <div className="open-tabs-bar">
-          {openFiles.map((fp) => {
-            const active = fp === filePath;
-            const base = fp.split('/').pop() ?? fp;
-            return (
-              <div
-                key={fp}
-                className={`file-tab ${active ? 'active' : ''}`}
-                onClick={() => onSelectTab(fp)}
-                title={fp}
+      <div className="open-tabs-bar">
+        {overviewSlot && onOpenOverview && (
+          <div
+            className={`file-tab ${showingOverview ? 'active' : ''}`}
+            onClick={onOpenOverview}
+            title="项目阅读概览"
+            style={{ flexShrink: 0 }}
+          >
+            <LayoutDashboard size={12} color={showingOverview ? '#60a5fa' : '#94a3b8'} style={{ flexShrink: 0 }} />
+            <span>概览</span>
+          </div>
+        )}
+        {openFiles.map((fp) => {
+          const active = !showingOverview && fp === filePath;
+          const base = fp.split('/').pop() ?? fp;
+          return (
+            <div
+              key={fp}
+              className={`file-tab ${active ? 'active' : ''}`}
+              onClick={() => onSelectTab(fp)}
+              title={fp}
+            >
+              <FileCode2 size={12} color={active ? '#60a5fa' : '#64748b'} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{base}</span>
+              <button
+                type="button"
+                className="file-tab-close"
+                title="关闭标签"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(fp);
+                }}
               >
-                <FileCode2 size={12} color={active ? '#60a5fa' : '#64748b'} style={{ flexShrink: 0 }} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{base}</span>
-                <button
-                  type="button"
-                  className="file-tab-close"
-                  title="关闭标签"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(fp);
-                  }}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                <X size={11} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
 
       <div className="editor-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
@@ -1061,11 +1212,23 @@ export function CodeViewer({
             </>
           )}
           <span className="badge">{annotations.length} 条注释</span>
+          {annotations.length > 0 && showAnnotations && !showingOverview && (
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '3px 7px', fontSize: 11.5 }}
+              onClick={handleToggleCollapseAll}
+              title={allCollapsed ? '展开当前文件全部注释' : '收起当前文件全部注释'}
+            >
+              {allCollapsed ? <UnfoldVertical size={13} /> : <FoldVertical size={13} />}
+              {allCollapsed ? '全部展开' : '全部收起'}
+            </button>
+          )}
           <button
             type="button"
             className="btn"
             onClick={() => setShowAnnotations((v) => !v)}
-            title="显示或隐藏行内虚拟注释"
+            title="显示或隐藏行内虚拟注释 (Option+A)"
           >
             {showAnnotations ? <Eye size={14} /> : <EyeOff size={14} />}
             {showAnnotations ? '隐藏注释' : '显示注释'}
@@ -1083,7 +1246,9 @@ export function CodeViewer({
       )}
 
       <div ref={editorBodyRef} className="editor-body">
-        {filePath ? (
+        {showingOverview && overviewSlot ? (
+          overviewSlot
+        ) : filePath ? (
           <>
             <Editor
               height="100%"
@@ -1113,7 +1278,12 @@ export function CodeViewer({
                 selection={(explainExpanded && lockedSelection) ? lockedSelection : selection!}
                 anchor={popoverAnchor}
                 annotating={annotating}
+                model={fastModel}
+                onModelChange={onFastModelChange}
+                customModels={customModels}
+                onAddCustomModel={onAddCustomModel}
                 noteTriggerSeq={noteTriggerSeq}
+                askTriggerSeq={askTriggerSeq}
                 onAnnotateSelection={onAnnotateSelection}
                 onExpandChange={(exp) => {
                   setExplainExpanded(exp);

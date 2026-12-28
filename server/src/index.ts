@@ -14,6 +14,7 @@ import { eventBus } from './events.js';
 import {
   describeContext,
   getGitHeadInfo,
+  listAllFiles,
   listTree,
   readFileSlice,
   reanchorSnippet,
@@ -297,6 +298,20 @@ app.get('/api/projects/:id/tree', (req, res) => {
   try {
     const entries = listTree(project.rootPath, dir, depth);
     res.json({ entries });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/projects/:id/files', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  try {
+    const files = listAllFiles(project.rootPath);
+    res.json({ files, total: files.length });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }

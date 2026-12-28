@@ -105,6 +105,10 @@ export const api = {
     return requestJson(`/api/projects/${projectId}/tree?${params.toString()}`);
   },
 
+  listFiles(projectId: string): Promise<{ files: string[]; total: number }> {
+    return requestJson(`/api/projects/${projectId}/files`);
+  },
+
   getFile(
     projectId: string,
     filePath: string

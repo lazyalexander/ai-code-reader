@@ -4,6 +4,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitCommitHorizontal,
+  Keyboard,
   ListOrdered,
   ListTree,
   PanelLeft,
@@ -20,9 +21,19 @@ import { FileGuidePanel } from './components/FileGuidePanel';
 import { FileTree } from './components/FileTree';
 import { OutlinePanel } from './components/OutlinePanel';
 import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
+import { QuickOpenModal } from './components/QuickOpenModal';
 import { ReadingPlanPanel } from './components/ReadingPlanPanel';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import {
+  addCustomModel,
+  loadCustomModels,
+  loadDeepModel,
+  loadFastModel,
+  saveDeepModel,
+  saveFastModel,
+} from './models';
 import { buildFileBadges } from './readingStatus';
 import type {
   Annotation,
@@ -108,7 +119,41 @@ export function App() {
   const [qaMessages, setQaMessages] = useState<QaMessage[]>([]);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
 
-  const [model, setModel] = useState('gemini-4-hydrogen-medium');
+  const [fastModel, setFastModel] = useState<string>(() => loadFastModel());
+  const [model, setModel] = useState<string>(() => loadDeepModel());
+  const [customModels, setCustomModels] = useState<string[]>(() => loadCustomModels());
+  const [repoFiles, setRepoFiles] = useState<string[]>([]);
+  const [repoFilesLoading, setRepoFilesLoading] = useState(false);
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [shortcutsVisible, setShortcutsVisible] = useState(false);
+
+  const handleFastModelChange = useCallback((m: string) => {
+    setFastModel(m);
+    saveFastModel(m);
+  }, []);
+
+  const handleDeepModelChange = useCallback((m: string) => {
+    setModel(m);
+    saveDeepModel(m);
+  }, []);
+
+  const handleAddCustomModel = useCallback((m: string) => {
+    setCustomModels(addCustomModel(m));
+  }, []);
+
+  const loadRepoFiles = useCallback(async (projectId: string) => {
+    setRepoFiles([]);
+    setRepoFilesLoading(true);
+    try {
+      const res = await api.listFiles(projectId);
+      setRepoFiles(res.files);
+    } catch {
+      setRepoFiles([]);
+    } finally {
+      setRepoFilesLoading(false);
+    }
+  }, []);
+
   const [liveConnected, setLiveConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<ToastNotice | null>(null);
@@ -254,6 +299,7 @@ export function App() {
         .getFileGuides(bundle.project.id)
         .then((res) => setSuggestedEntries(res.suggestedEntries))
         .catch(() => {});
+      void loadRepoFiles(bundle.project.id);
 
       const initialFile = bundle.context?.activeFile;
       if (initialFile) {
@@ -263,7 +309,7 @@ export function App() {
         setFileContent('');
       }
     },
-    [loadFile]
+    [loadFile, loadRepoFiles]
   );
 
   // Initial load of saved projects
@@ -413,6 +459,7 @@ export function App() {
         .getFileGuides(bundle.project.id)
         .then((res) => setSuggestedEntries(res.suggestedEntries))
         .catch(() => {});
+      void loadRepoFiles(bundle.project.id);
       const list = await api.listProjects();
       setProjects(list.projects);
       if (bundle.context?.activeFile) {
@@ -984,7 +1031,23 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'b') {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const inEditable =
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        (tag === 'TEXTAREA' && !target?.classList.contains('inputarea'));
+
+      if (mod && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        if (activeProject) setQuickOpenVisible(true);
+      } else if (mod && e.key === '/') {
+        e.preventDefault();
+        setShortcutsVisible((v) => !v);
+      } else if (!mod && !e.altKey && e.key === '?' && !inEditable) {
+        e.preventDefault();
+        setShortcutsVisible((v) => !v);
+      } else if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setLeftOpen((v) => !v);
       } else if (mod && e.key.toLowerCase() === 'j') {
@@ -1002,7 +1065,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleGoBack, handleGoForward, showRepoPopover]);
+  }, [handleGoBack, handleGoForward, showRepoPopover, activeProject]);
 
   // Drag resize sidebars smoothly
   useEffect(() => {
@@ -1079,6 +1142,22 @@ export function App() {
             <FolderPlus size={14} />
             打开仓库
           </button>
+
+          {activeProject && (
+            <button
+              type="button"
+              className="btn"
+              style={{ color: 'var(--text-muted)', minWidth: 168, justifyContent: 'space-between', fontSize: 12 }}
+              onClick={() => setQuickOpenVisible(true)}
+              title="快速搜索打开文件 (⌘P)"
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <SearchIcon size={13} />
+                搜索文件...
+              </span>
+              <kbd className="kbd-key" style={{ fontSize: 10 }}>⌘P</kbd>
+            </button>
+          )}
         </div>
 
         <div className="topbar-right">
@@ -1124,6 +1203,14 @@ export function App() {
             title="显示/隐藏右侧面板 (⌘J)"
           >
             <PanelRight size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setShortcutsVisible(true)}
+            title="快捷键速查 (? / ⌘/)"
+          >
+            <Keyboard size={15} />
           </button>
 
           <span className={`badge ${liveConnected ? 'badge-ok' : ''}`}>
@@ -1284,6 +1371,10 @@ export function App() {
                 canGoBack={navState.index > 0}
                 canGoForward={navState.index < navState.stack.length - 1}
                 trail={trail}
+                fastModel={fastModel}
+                onFastModelChange={handleFastModelChange}
+                customModels={customModels}
+                onAddCustomModel={handleAddCustomModel}
                 onSelectTab={(fp) => void loadFile(activeProject.id, fp, undefined, undefined, false)}
                 onCloseTab={handleCloseTab}
                 onGoBack={() => void handleGoBack()}
@@ -1370,7 +1461,9 @@ export function App() {
                   activeFile={activeFile}
                   selection={selection}
                   model={model}
-                  onModelChange={setModel}
+                  onModelChange={handleDeepModelChange}
+                  customModels={customModels}
+                  onAddCustomModel={handleAddCustomModel}
                   qaMessages={qaMessages}
                   fileAnnotations={fileAnnotations}
                   streamingText={streamingText}
@@ -1380,6 +1473,13 @@ export function App() {
                   onCancelAsk={() => askAbortRef.current?.abort()}
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
                   onJumpToLine={(ln) => triggerFocus(ln)}
+                  onJumpToFileLine={(fp, ln) => {
+                    if (fp === activeFile) {
+                      triggerFocus(ln ?? 1);
+                    } else {
+                      void loadFile(activeProject.id, fp, ln ?? 1, 1, true, 'search');
+                    }
+                  }}
                   onUpdateAnnotation={handleUpdateAnnotation}
                   onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 />
@@ -1415,6 +1515,19 @@ export function App() {
       )}
 
       {/* Floating Toast Stack */}
+      <QuickOpenModal
+        open={quickOpenVisible}
+        files={repoFiles}
+        loading={repoFilesLoading}
+        openFiles={openFiles}
+        fileBadges={fileBadges}
+        onSelect={(fp) => {
+          if (activeProject) void loadFile(activeProject.id, fp, undefined, undefined, true, 'search');
+        }}
+        onClose={() => setQuickOpenVisible(false)}
+      />
+      <ShortcutsModal open={shortcutsVisible} onClose={() => setShortcutsVisible(false)} />
+
       {(noticeBanner || errorBanner) && (
         <div className="toast-stack">
           {noticeBanner && (

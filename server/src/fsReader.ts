@@ -79,6 +79,67 @@ export function listTree(rootPath: string, relDir = '', maxDepth = 2): TreeEntry
   return walk(dirPath, relDir.replace(/^\/+|\/+$/g, ''), maxDepth);
 }
 
+export function listAllFiles(rootPath: string, limit = 25000): string[] {
+  const root = path.resolve(rootPath);
+  if (!fs.existsSync(root)) return [];
+
+  const rg = spawnSync(
+    'rg',
+    [
+      '--files',
+      '-g', '!.git',
+      '-g', '!node_modules',
+      '-g', '!.venv',
+      '-g', '!venv',
+      '-g', '!__pycache__',
+      '-g', '!dist',
+      '-g', '!build',
+    ],
+    { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
+  );
+
+  if (!rg.error && rg.status === 0 && rg.stdout) {
+    return rg.stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((f) => f.replace(/\\/g, '/'))
+      .slice(0, limit);
+  }
+
+  // Fallback recursive walk when rg is unavailable
+  const realRoot = fs.realpathSync(root);
+  const files: string[] = [];
+  function walk(absDir: string, currentRel: string): void {
+    if (files.length >= limit) return;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (files.length >= limit) return;
+      if (d.name === '.DS_Store') continue;
+      if (d.isDirectory() && IGNORED_DIRS.has(d.name)) continue;
+      const rel = currentRel ? `${currentRel}/${d.name}` : d.name;
+      const abs = path.join(absDir, d.name);
+      try {
+        const real = fs.realpathSync(abs);
+        if (real !== realRoot && !real.startsWith(realRoot + path.sep)) continue;
+      } catch {
+        continue;
+      }
+      if (d.isDirectory()) {
+        walk(abs, rel);
+      } else if (d.isFile()) {
+        files.push(rel);
+      }
+    }
+  }
+  walk(root, '');
+  return files;
+}
+
 export function readFileSlice(
   rootPath: string,
   relPath: string,

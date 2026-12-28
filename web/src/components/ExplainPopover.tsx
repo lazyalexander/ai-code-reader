@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { api, type ExplainPreset } from '../api';
 import type { CodeSelection } from './CodeViewer';
+import { ModelSelect } from './ModelSelect';
 
 interface ExplainTurn {
   q: string;
@@ -15,7 +16,12 @@ interface ExplainPopoverProps {
   selection: CodeSelection;
   anchor: { top: number; left: number };
   annotating?: boolean;
+  model: string;
+  onModelChange: (model: string) => void;
+  customModels: string[];
+  onAddCustomModel: (model: string) => void;
   noteTriggerSeq?: number;
+  askTriggerSeq?: number;
   onExpandChange?: (expanded: boolean) => void;
   onAnnotateSelection?: (sel: CodeSelection) => void;
   onPinAnnotation: (payload: {
@@ -37,19 +43,17 @@ const PRESETS: Array<{ id: Exclude<ExplainPreset, 'custom'>; label: string }> = 
   { id: 'dataflow', label: '数据怎么流动' },
 ];
 
-const EXPLAIN_MODELS = [
-  { id: 'gemini-4-hydrogen-low', label: 'Hydrogen Low (快)' },
-  { id: 'gemini-4-hydrogen-medium', label: 'Hydrogen Medium' },
-  { id: 'gemini-4-hydrogen-high', label: 'Hydrogen High' },
-  { id: 'gemini-4-neon-high', label: 'Neon High' },
-];
-
 export function ExplainPopover({
   projectId,
   selection,
   anchor,
   annotating,
+  model,
+  onModelChange,
+  customModels,
+  onAddCustomModel,
   noteTriggerSeq,
+  askTriggerSeq,
   onExpandChange,
   onAnnotateSelection,
   onPinAnnotation,
@@ -66,7 +70,6 @@ export function ExplainPopover({
     setExpanded(val);
     onExpandChange?.(val);
   };
-  const [model, setModel] = useState('gemini-4-hydrogen-low');
   const [turns, setTurns] = useState<ExplainTurn[]>([]);
   const [activeQuestion, setActiveQuestion] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState('');
@@ -77,6 +80,7 @@ export function ExplainPopover({
   const [pinnedIdx, setPinnedIdx] = useState<Record<number, boolean>>({});
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const followUpInputRef = useRef<HTMLInputElement | null>(null);
 
   // Reset popover turns if user selects a completely different code range while not expanded
   const selKey = `${selection.filePath}:${selection.startLine}-${selection.endLine}`;
@@ -103,6 +107,15 @@ export function ExplainPopover({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteTriggerSeq]);
+
+  useEffect(() => {
+    if (askTriggerSeq && askTriggerSeq > 0) {
+      setMode('explain');
+      updateExpanded(true);
+      window.setTimeout(() => followUpInputRef.current?.focus(), 20);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askTriggerSeq]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -432,19 +445,14 @@ export function ExplainPopover({
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <select
-            className="select"
+          <ModelSelect
             style={{ fontSize: 11, padding: '2px 5px' }}
             value={model}
-            onChange={(e) => setModel(e.target.value)}
+            onChange={onModelChange}
+            customModels={customModels}
+            onAddCustomModel={onAddCustomModel}
             disabled={loading}
-          >
-            {EXPLAIN_MODELS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
+          />
           <button
             type="button"
             className="btn-ghost"
@@ -530,6 +538,7 @@ export function ExplainPopover({
 
       <form className="explain-popover-footer" onSubmit={handleFollowUpSubmit}>
         <input
+          ref={followUpInputRef}
           className="input"
           style={{ flex: 1, minWidth: 0, fontSize: 12 }}
           placeholder="继续追问这段代码..."

@@ -1,8 +1,9 @@
-import { BookmarkPlus, Loader2, Pencil, Send, Square, Trash2 } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { BookmarkPlus, CheckCircle2, HelpCircle, Loader2, Pencil, Send, Square, Trash2 } from 'lucide-react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import type { Annotation, QaMessage } from '../types';
 import type { CodeSelection } from './CodeViewer';
+import { ModelSelect } from './ModelSelect';
 
 export type RightPaneTab = 'qa' | 'notes' | 'diagrams';
 
@@ -15,26 +16,35 @@ interface QaDrawerProps {
   selection: CodeSelection | null;
   model: string;
   onModelChange: (model: string) => void;
+  customModels: string[];
+  onAddCustomModel: (model: string) => void;
   qaMessages: QaMessage[];
   fileAnnotations: Annotation[];
   streamingText: string;
   streamingStatus: string | null;
   asking: boolean;
+  draftPrompt?: { text: string; seq: number } | null;
+  activeFileQuestionCount?: number;
+  onResolveActiveFileQuestions?: () => void;
   onAsk: (question: string) => void;
   onCancelAsk: () => void;
   onPromoteQaToAnnotation: (qa: QaMessage) => void;
   onJumpToLine: (line: number) => void;
+  onJumpToFileLine: (filePath: string, line?: number) => void;
   onUpdateAnnotation: (id: string, patch: { title: string; contentMd: string }) => Promise<void>;
   onDeleteAnnotation: (id: string) => void;
 }
 
-const MODELS = [
-  { id: 'gemini-4-hydrogen-low', label: 'Gemini Hydrogen (Low · 快)' },
-  { id: 'gemini-4-hydrogen-medium', label: 'Gemini Hydrogen (Medium)' },
-  { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
-  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High · 强推理)' },
-  { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
-];
+const FILE_LINE_RE = /^([a-zA-Z0-9_.\-/]+\.(?:pyi?|tsx?|jsx?|rs|go|cpp|cc|cxx|cu|cuh|c|hpp|h|md|json|ya?ml|toml|sql|css|html|sh))(?::L?(\d+)(?:-\d+)?)?$/;
+
+function parseFileRef(text: string): { filePath: string; line?: number } | null {
+  const trimmed = text.trim();
+  const m = trimmed.match(FILE_LINE_RE);
+  if (!m) return null;
+  // Require either a directory slash or explicit line number so bare words like "main.py" don't over-match unless clear
+  if (!m[1].includes('/') && !m[2]) return null;
+  return { filePath: m[1], line: m[2] ? Number(m[2]) : undefined };
+}
 
 export function QaDrawer({
   activeTab,
@@ -45,23 +55,81 @@ export function QaDrawer({
   selection,
   model,
   onModelChange,
+  customModels,
+  onAddCustomModel,
   qaMessages,
   fileAnnotations,
   streamingText,
   streamingStatus,
   asking,
+  draftPrompt,
+  activeFileQuestionCount = 0,
+  onResolveActiveFileQuestions,
   onAsk,
   onCancelAsk,
   onPromoteQaToAnnotation,
   onJumpToLine,
+  onJumpToFileLine,
   onUpdateAnnotation,
   onDeleteAnnotation,
 }: QaDrawerProps) {
   const [question, setQuestion] = useState('');
+  const [qaScope, setQaScope] = useState<'file' | 'all'>('file');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editBody, setEditBody] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (draftPrompt && draftPrompt.seq > 0) {
+      setQuestion(draftPrompt.text);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      }, 40);
+    }
+  }, [draftPrompt]);
+
+  const fileQaMessages = useMemo(
+    () => (activeFile ? qaMessages.filter((qa) => qa.filePath === activeFile) : qaMessages),
+    [qaMessages, activeFile]
+  );
+
+  const visibleQaMessages = activeFile && qaScope === 'file' ? fileQaMessages : qaMessages;
+
+  const mdComponents = useMemo(
+    () => ({
+      code({ className, children, ...props }: { className?: string; children?: ReactNode }) {
+        const isBlock = !!className?.includes('language-');
+        if (!isBlock) {
+          const text = String(children ?? '').replace(/\n$/, '');
+          const ref = parseFileRef(text);
+          if (ref) {
+            return (
+              <button
+                type="button"
+                className="md-file-link"
+                title={`跳转到 ${ref.filePath}${ref.line ? `:${ref.line}` : ''}`}
+                onClick={() => onJumpToFileLine(ref.filePath, ref.line)}
+              >
+                {text}
+              </button>
+            );
+          }
+        }
+        return (
+          <code className={className} {...props}>
+            {children}
+          </code>
+        );
+      },
+    }),
+    [onJumpToFileLine]
+  );
 
   const startEdit = (ann: Annotation) => {
     setEditingId(ann.id);
@@ -128,6 +196,43 @@ export function QaDrawer({
         <div style={{ flex: 1, minHeight: 0 }}>{diagramSlot}</div>
       ) : activeTab === 'qa' ? (
         <>
+          {activeFile && qaMessages.length > 0 && (
+            <div className="qa-filter-bar">
+              <button
+                type="button"
+                className={`qa-scope-btn ${qaScope === 'file' ? 'active' : ''}`}
+                onClick={() => setQaScope('file')}
+              >
+                当前文件 ({fileQaMessages.length})
+              </button>
+              <button
+                type="button"
+                className={`qa-scope-btn ${qaScope === 'all' ? 'active' : ''}`}
+                onClick={() => setQaScope('all')}
+              >
+                全部 ({qaMessages.length})
+              </button>
+            </div>
+          )}
+
+          {activeFile && activeFileQuestionCount > 0 && onResolveActiveFileQuestions && (
+            <div className="question-resolve-bar">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                <HelpCircle size={13} style={{ flexShrink: 0 }} />
+                <span>当前文件有 {activeFileQuestionCount} 个步骤标为「疑问」</span>
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: 11, padding: '2px 7px', flexShrink: 0 }}
+                onClick={onResolveActiveFileQuestions}
+              >
+                <CheckCircle2 size={11} />
+                标为已读
+              </button>
+            </div>
+          )}
+
           <div className="qa-scroll">
             {(asking || streamingText) && (
               <div className="qa-card" style={{ borderColor: 'var(--accent)' }}>
@@ -146,7 +251,7 @@ export function QaDrawer({
                 </div>
                 {streamingText && (
                   <div className="markdown-body">
-                    <Markdown>{streamingText}</Markdown>
+                    <Markdown components={mdComponents}>{streamingText}</Markdown>
                   </div>
                 )}
               </div>
@@ -158,7 +263,21 @@ export function QaDrawer({
               </div>
             )}
 
-            {qaMessages.map((qa) => (
+            {qaMessages.length > 0 && visibleQaMessages.length === 0 && !asking && (
+              <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8, display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+                <span>当前文件暂无问答记录。</span>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 11.5, padding: '3px 9px' }}
+                  onClick={() => setQaScope('all')}
+                >
+                  查看全部 ({qaMessages.length})
+                </button>
+              </div>
+            )}
+
+            {visibleQaMessages.map((qa) => (
               <div key={qa.id} className="qa-card">
                 <div
                   style={{
@@ -172,20 +291,19 @@ export function QaDrawer({
                   <span style={{ fontWeight: 600, fontSize: 12.5 }}>{qa.question}</span>
                 </div>
                 {qa.filePath && (
-                  <div
-                    style={{
-                      fontFamily: 'var(--font-mono)',
-                      fontSize: 11,
-                      color: 'var(--accent)',
-                      marginBottom: 6,
-                    }}
+                  <button
+                    type="button"
+                    className="md-file-link"
+                    style={{ marginBottom: 6, display: 'inline-block' }}
+                    title="点击跳转到该代码位置"
+                    onClick={() => onJumpToFileLine(qa.filePath!, qa.startLine ?? 1)}
                   >
                     上下文：{qa.filePath}
                     {qa.startLine ? `:${qa.startLine}-${qa.endLine ?? qa.startLine}` : ''}
-                  </div>
+                  </button>
                 )}
                 <div className="markdown-body" style={{ color: '#c9d1d9' }}>
-                  <Markdown>{qa.answerMd}</Markdown>
+                  <Markdown components={mdComponents}>{qa.answerMd}</Markdown>
                 </div>
                 {qa.filePath && qa.startLine && (
                   <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
@@ -222,21 +340,17 @@ export function QaDrawer({
                   ? `当前文件：${activeFile}`
                   : '未绑定文件'}
               </span>
-              <select
-                className="select"
+              <ModelSelect
                 style={{ fontSize: 11, padding: '3px 6px' }}
                 value={model}
-                onChange={(e) => onModelChange(e.target.value)}
-              >
-                {MODELS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+                onChange={onModelChange}
+                customModels={customModels}
+                onAddCustomModel={onAddCustomModel}
+              />
             </div>
 
             <textarea
+              ref={textareaRef}
               className="textarea"
               placeholder="针对当前代码提问... (Cmd/Ctrl + Enter 发送)"
               value={question}
