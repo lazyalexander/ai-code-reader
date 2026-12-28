@@ -193,6 +193,7 @@ export class ReaderDatabase {
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         name TEXT NOT NULL,
+        remote_url TEXT,
         base_commit TEXT,
         base_branch TEXT,
         source_path TEXT,
@@ -220,6 +221,10 @@ export class ReaderDatabase {
     const cols = this.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'pinned_commit')) {
       this.db.exec('ALTER TABLE projects ADD COLUMN pinned_commit TEXT');
+    }
+    const ovCols = this.db.prepare('PRAGMA table_info(overlay_layers)').all() as Array<{ name: string }>;
+    if (!ovCols.some((c) => c.name === 'remote_url')) {
+      this.db.exec('ALTER TABLE overlay_layers ADD COLUMN remote_url TEXT');
     }
   }
 
@@ -1100,6 +1105,7 @@ export class ReaderDatabase {
     id?: string;
     projectId: string;
     name: string;
+    remoteUrl?: string | null;
     baseCommit: string | null;
     baseBranch: string | null;
     sourcePath?: string | null;
@@ -1114,12 +1120,13 @@ export class ReaderDatabase {
       this.db
         .prepare(
           `UPDATE overlay_layers
-           SET name = ?, base_commit = ?, base_branch = ?, source_path = ?,
+           SET name = ?, remote_url = ?, base_commit = ?, base_branch = ?, source_path = ?,
                enabled = ?, annotations_json = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
           input.name,
+          input.remoteUrl ?? null,
           input.baseCommit,
           input.baseBranch,
           input.sourcePath ?? null,
@@ -1134,13 +1141,14 @@ export class ReaderDatabase {
     this.db
       .prepare(
         `INSERT INTO overlay_layers (
-           id, project_id, name, base_commit, base_branch, source_path, enabled, annotations_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           id, project_id, name, remote_url, base_commit, base_branch, source_path, enabled, annotations_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.projectId,
         input.name,
+        input.remoteUrl ?? null,
         input.baseCommit,
         input.baseBranch,
         input.sourcePath ?? null,
@@ -1307,6 +1315,7 @@ function mapOverlayLayer(row: Record<string, unknown>): OverlayLayer {
     id: String(row.id),
     projectId: String(row.project_id),
     name: String(row.name),
+    remoteUrl: row.remote_url ? String(row.remote_url) : null,
     baseCommit: row.base_commit ? String(row.base_commit) : null,
     baseBranch: row.base_branch ? String(row.base_branch) : null,
     sourcePath: row.source_path ? String(row.source_path) : null,

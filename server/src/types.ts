@@ -16,6 +16,10 @@ export interface GitHeadInfo {
   commit: string | null;
   branch: string | null;
   dirty: boolean;
+  remoteUrl?: string | null;
+  upstreamRef?: string | null;
+  upstreamCommit?: string | null;
+  headPublished?: boolean;
 }
 
 export type TrailSource =
@@ -113,6 +117,7 @@ export interface AnnotationOverlayFile {
   version: 1;
   name: string;
   projectName: string;
+  remoteUrl?: string | null;
   baseCommit: string | null;
   baseBranch: string | null;
   exportedAt: string;
@@ -123,6 +128,7 @@ export interface OverlayLayer {
   id: string;
   projectId: string;
   name: string;
+  remoteUrl?: string | null;
   baseCommit: string | null;
   baseBranch: string | null;
   sourcePath: string | null;

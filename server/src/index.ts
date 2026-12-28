@@ -15,6 +15,7 @@ import {
 import { ReaderDatabase, hashSnippet } from './db.js';
 import { eventBus } from './events.js';
 import {
+  commitExists,
   describeContext,
   getGitHeadInfo,
   listAllFiles,
@@ -636,6 +637,8 @@ app.post('/api/projects/:id/overlays/export', (req, res) => {
   }
   const schema = z.object({
     name: z.string().trim().min(1).max(80).optional(),
+    commit: z.string().trim().optional(),
+    force: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body ?? {});
   if (!parsed.success) {
@@ -644,15 +647,33 @@ app.post('/api/projects/:id/overlays/export', (req, res) => {
   }
 
   const gitInfo = getGitHeadInfo(project.rootPath);
-  const baseCommit = gitInfo.commit ?? project.pinnedCommit;
+  const lockedToRemote =
+    !!parsed.data.commit &&
+    !!gitInfo.upstreamCommit &&
+    parsed.data.commit === gitInfo.upstreamCommit;
+  const hasUnpublishedLocal = gitInfo.dirty || gitInfo.headPublished === false;
+
+  if (!lockedToRemote && hasUnpublishedLocal && !parsed.data.force) {
+    res.status(409).json({
+      code: 'UNPUBLISHED_LOCAL_CHANGES',
+      error: gitInfo.dirty
+        ? '当前本地工作区有未提交修改，直接导出可能导致他人无法对齐源码行号'
+        : '当前本地 HEAD 尚未推送到 GitHub 远端分支',
+      gitInfo,
+    });
+    return;
+  }
+
+  const baseCommit = parsed.data.commit || gitInfo.commit || project.pinnedCommit;
   const packName = parsed.data.name || `${project.name}${baseCommit ? `@${baseCommit}` : ''}`;
   const anns = db.listAnnotations(project.id);
   const overlay = {
     version: 1 as const,
     name: packName,
     projectName: project.name,
+    remoteUrl: gitInfo.remoteUrl ?? null,
     baseCommit,
-    baseBranch: gitInfo.branch,
+    baseBranch: lockedToRemote ? gitInfo.upstreamRef ?? gitInfo.branch : gitInfo.branch,
     exportedAt: new Date().toISOString(),
     annotations: anns.map((a) => ({
       id: a.id,
@@ -704,6 +725,7 @@ app.post('/api/projects/:id/overlays/import', (req, res) => {
   const overlaySchema = z.object({
     version: z.number().optional(),
     name: z.string().trim().min(1),
+    remoteUrl: z.string().nullable().optional().default(null),
     baseCommit: z.string().nullable().optional().default(null),
     baseBranch: z.string().nullable().optional().default(null),
     annotations: z.array(entrySchema),
@@ -749,6 +771,7 @@ app.post('/api/projects/:id/overlays/import', (req, res) => {
   const layer = db.upsertOverlayLayer({
     projectId: project.id,
     name: parsedBody.data.name || parsedOverlay.data.name,
+    remoteUrl: parsedOverlay.data.remoteUrl ?? null,
     baseCommit: parsedOverlay.data.baseCommit ?? null,
     baseBranch: parsedOverlay.data.baseBranch ?? null,
     sourcePath,
@@ -756,8 +779,11 @@ app.post('/api/projects/:id/overlays/import', (req, res) => {
     annotations: normalizedEntries,
   });
   const overlays = db.listOverlayLayers(project.id);
+  const commitAvailableLocally = layer.baseCommit
+    ? commitExists(project.rootPath, layer.baseCommit)
+    : true;
   eventBus.emit({ type: 'overlays_changed', projectId: project.id, overlays });
-  res.json({ layer, overlays });
+  res.json({ layer, overlays, commitAvailableLocally });
 });
 
 app.patch('/api/overlays/:layerId', (req, res) => {
@@ -1591,179 +1617,6 @@ app.delete('/api/diagrams/:id', (req, res) => {
     });
   }
   res.json({ deleted: true });
-});
-
-// --- Read-only Git-Pinned Overlay Layers ---
-app.get('/api/projects/:id/overlays', (req, res) => {
-  const project = db.getProject(req.params.id);
-  if (!project) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  res.json({ overlays: db.listOverlayLayers(project.id) });
-});
-
-app.post('/api/projects/:id/overlays/export', (req, res) => {
-  const project = db.getProject(req.params.id);
-  if (!project) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  const schema = z.object({
-    name: z.string().trim().min(1).max(80).optional(),
-  });
-  const parsed = schema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.flatten() });
-    return;
-  }
-
-  const gitInfo = getGitHeadInfo(project.rootPath);
-  const baseCommit = gitInfo.commit ?? project.pinnedCommit;
-  const packName = parsed.data.name || `${project.name}${baseCommit ? `@${baseCommit}` : ''}`;
-  const anns = db.listAnnotations(project.id);
-  const overlay = {
-    version: 1 as const,
-    name: packName,
-    projectName: project.name,
-    baseCommit,
-    baseBranch: gitInfo.branch,
-    exportedAt: new Date().toISOString(),
-    annotations: anns.map((a) => ({
-      id: a.id,
-      filePath: a.filePath,
-      symbolName: a.symbolName,
-      startLine: a.startLine,
-      endLine: a.endLine,
-      codeSnippet: a.codeSnippet,
-      codeHash: a.codeHash,
-      title: a.title,
-      contentMd: a.contentMd,
-      sourceType: a.sourceType,
-      createdAt: a.createdAt,
-      updatedAt: a.updatedAt,
-    })),
-  };
-
-  // Write sidecar file strictly outside target repository (~/.codereader/overlays/<project>/)
-  const slug = project.name.replace(/[^\w.-]+/g, '_') || project.id;
-  const overlayDir = path.join(os.homedir(), '.codereader', 'overlays', slug);
-  fs.mkdirSync(overlayDir, { recursive: true });
-  const fileSlug = packName.replace(/[^\w\u4e00-\u9fa5@.-]+/g, '_');
-  const sidecarPath = path.join(overlayDir, `${fileSlug}.overlay.json`);
-  fs.writeFileSync(sidecarPath, JSON.stringify(overlay, null, 2), 'utf8');
-
-  res.json({ overlay, sidecarPath });
-});
-
-app.post('/api/projects/:id/overlays/import', (req, res) => {
-  const project = db.getProject(req.params.id);
-  if (!project) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  const entrySchema = z.object({
-    id: z.string().min(1),
-    filePath: z.string().min(1),
-    symbolName: z.string().nullable().optional().default(null),
-    startLine: z.number().int().positive(),
-    endLine: z.number().int().positive(),
-    codeSnippet: z.string().optional().default(''),
-    codeHash: z.string().optional().default(''),
-    title: z.string().min(1),
-    contentMd: z.string().min(1),
-    sourceType: z.enum(['ai_generated', 'from_qa', 'user_note']).optional().default('user_note'),
-    createdAt: z.string().optional(),
-    updatedAt: z.string().optional(),
-  });
-  const overlaySchema = z.object({
-    version: z.number().optional(),
-    name: z.string().trim().min(1),
-    baseCommit: z.string().nullable().optional().default(null),
-    baseBranch: z.string().nullable().optional().default(null),
-    annotations: z.array(entrySchema),
-  });
-  const bodySchema = z.object({
-    overlay: overlaySchema.optional(),
-    filePath: z.string().trim().min(1).optional(),
-    name: z.string().trim().min(1).optional(),
-  });
-  const parsedBody = bodySchema.safeParse(req.body);
-  if (!parsedBody.success) {
-    res.status(400).json({ error: parsedBody.error.flatten() });
-    return;
-  }
-
-  let rawOverlay: unknown = parsedBody.data.overlay;
-  let sourcePath: string | null = null;
-  if (!rawOverlay && parsedBody.data.filePath) {
-    try {
-      const absOverlay = path.resolve(parsedBody.data.filePath);
-      rawOverlay = JSON.parse(fs.readFileSync(absOverlay, 'utf8'));
-      sourcePath = absOverlay;
-    } catch (err) {
-      res.status(400).json({ error: `读取伴读包失败: ${(err as Error).message}` });
-      return;
-    }
-  }
-  const parsedOverlay = overlaySchema.safeParse(rawOverlay);
-  if (!parsedOverlay.success) {
-    res.status(400).json({ error: '伴读包 JSON 格式无效' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const normalizedEntries = parsedOverlay.data.annotations.map((a) => ({
-    ...a,
-    symbolName: a.symbolName ?? null,
-    codeHash: a.codeHash || hashSnippet(a.codeSnippet || `${a.filePath}:${a.startLine}-${a.endLine}`),
-    createdAt: a.createdAt || now,
-    updatedAt: a.updatedAt || now,
-  }));
-
-  const layer = db.upsertOverlayLayer({
-    projectId: project.id,
-    name: parsedBody.data.name || parsedOverlay.data.name,
-    baseCommit: parsedOverlay.data.baseCommit ?? null,
-    baseBranch: parsedOverlay.data.baseBranch ?? null,
-    sourcePath,
-    enabled: true,
-    annotations: normalizedEntries,
-  });
-  const overlays = db.listOverlayLayers(project.id);
-  eventBus.emit({ type: 'overlays_changed', projectId: project.id, overlays });
-  res.json({ layer, overlays });
-});
-
-app.patch('/api/overlays/:layerId', (req, res) => {
-  const schema = z.object({
-    enabled: z.boolean().optional(),
-    name: z.string().trim().min(1).optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.flatten() });
-    return;
-  }
-  const layer = db.updateOverlayLayer(req.params.layerId, parsed.data);
-  if (!layer) {
-    res.status(404).json({ error: 'Overlay layer not found' });
-    return;
-  }
-  const overlays = db.listOverlayLayers(layer.projectId);
-  eventBus.emit({ type: 'overlays_changed', projectId: layer.projectId, overlays });
-  res.json({ layer, overlays });
-});
-
-app.delete('/api/overlays/:layerId', (req, res) => {
-  const result = db.deleteOverlayLayer(req.params.layerId);
-  if (!result.deleted || !result.projectId) {
-    res.status(404).json({ error: 'Overlay layer not found' });
-    return;
-  }
-  const overlays = db.listOverlayLayers(result.projectId);
-  eventBus.emit({ type: 'overlays_changed', projectId: result.projectId, overlays });
-  res.json({ deleted: true, overlays });
 });
 
 // --- Streamable HTTP MCP Endpoint ---

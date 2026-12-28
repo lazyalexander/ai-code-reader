@@ -1,6 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { GitHeadInfo } from './types.js';
+
+export type { GitHeadInfo };
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -383,12 +386,6 @@ export function describeContext(
 
 // --- Git Head Info ---
 
-export interface GitHeadInfo {
-  commit: string | null;
-  branch: string | null;
-  dirty: boolean;
-}
-
 export function getGitHeadInfo(rootPath: string): GitHeadInfo {
   const root = path.resolve(rootPath);
   const rev = spawnSync('git', ['-C', root, 'rev-parse', '--short', 'HEAD'], {
@@ -412,7 +409,91 @@ export function getGitHeadInfo(rootPath: string): GitHeadInfo {
   });
   const dirty = st.status === 0 ? st.stdout.trim().length > 0 : false;
 
-  return { commit, branch, dirty };
+  let remoteUrl: string | null = null;
+  const rem = spawnSync('git', ['-C', root, 'remote', 'get-url', 'origin'], {
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  if (rem.status === 0 && rem.stdout.trim()) {
+    remoteUrl = normalizeRemoteUrl(rem.stdout.trim());
+  }
+
+  let upstreamRef: string | null = null;
+  let upstreamCommit: string | null = null;
+  const up = spawnSync('git', ['-C', root, 'rev-parse', '--abbrev-ref', '@{u}'], {
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  if (up.status === 0 && up.stdout.trim()) {
+    upstreamRef = up.stdout.trim();
+  } else {
+    for (const candidate of ['origin/HEAD', 'origin/main', 'origin/master']) {
+      const check = spawnSync('git', ['-C', root, 'rev-parse', '--verify', '--quiet', candidate], {
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      if (check.status === 0) {
+        upstreamRef = candidate === 'origin/HEAD' ? 'origin/main' : candidate;
+        const sym = spawnSync('git', ['-C', root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], {
+          encoding: 'utf8',
+          timeout: 2000,
+        });
+        if (candidate === 'origin/HEAD' && sym.status === 0 && sym.stdout.trim()) {
+          upstreamRef = sym.stdout.trim();
+        }
+        break;
+      }
+    }
+  }
+  if (upstreamRef) {
+    const upRev = spawnSync('git', ['-C', root, 'rev-parse', '--short', upstreamRef], {
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (upRev.status === 0 && upRev.stdout.trim()) {
+      upstreamCommit = upRev.stdout.trim();
+    }
+  }
+
+  let headPublished = false;
+  if (commit) {
+    const pub = spawnSync('git', ['-C', root, 'branch', '-r', '--contains', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    headPublished = pub.status === 0 && pub.stdout.trim().length > 0;
+  }
+
+  return {
+    commit,
+    branch,
+    dirty,
+    remoteUrl,
+    upstreamRef,
+    upstreamCommit,
+    headPublished,
+  };
+}
+
+export function normalizeRemoteUrl(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  const ssh = s.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
+  if (ssh) {
+    return `https://${ssh[1]}/${ssh[2]}`;
+  }
+  return s.replace(/\.git$/, '');
+}
+
+export function commitExists(rootPath: string, commit: string): boolean {
+  const cleanCommit = commit.trim();
+  if (!/^[0-9a-fA-F]{4,40}$/.test(cleanCommit)) return false;
+  const res = spawnSync(
+    'git',
+    ['-C', path.resolve(rootPath), 'cat-file', '-e', `${cleanCommit}^{commit}`],
+    { encoding: 'utf8', timeout: 3000 }
+  );
+  return res.status === 0;
 }
 
 // --- Annotation Re-anchoring (handles line drift after git pull / edits) ---

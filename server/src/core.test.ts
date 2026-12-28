@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { hashSnippet, ReaderDatabase } from './db.js';
-import { listAllFiles, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import { commitExists, getGitHeadInfo, listAllFiles, normalizeRemoteUrl, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import type { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
@@ -257,6 +257,12 @@ describe('readFileAtCommit & overlayLayers', () => {
       assert.equal(hist.commit, c1);
       assert.match(hist.content, /def v1\(\):/);
       assert.doesNotMatch(hist.content, /def v2\(\):/);
+      assert.equal(commitExists(tmpDir, c1), true);
+      assert.equal(commitExists(tmpDir, 'deadbeef'), false);
+      assert.equal(normalizeRemoteUrl('git@github.com:vllm-project/vllm.git'), 'https://github.com/vllm-project/vllm');
+      const gitInfo = getGitHeadInfo(tmpDir);
+      assert.equal(gitInfo.dirty, false);
+      assert.equal(gitInfo.headPublished, false);
       assert.throws(() => readFileAtCommit(tmpDir, 'HEAD;rm', 'demo.py'), /Invalid git commit/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

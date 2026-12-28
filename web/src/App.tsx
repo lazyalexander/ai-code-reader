@@ -6,6 +6,8 @@ import {
   GitCommitHorizontal,
   Keyboard,
   ListTree,
+  Lock,
+  LockOpen,
   PanelLeft,
   PanelRight,
   Search as SearchIcon,
@@ -124,6 +126,7 @@ export function App() {
   const [viewCommit, setViewCommit] = useState<string | null>(null);
   const viewCommitRef = useRef<string | null>(null);
   viewCommitRef.current = viewCommit;
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
   const [qaMessages, setQaMessages] = useState<QaMessage[]>([]);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
 
@@ -1175,10 +1178,21 @@ export function App() {
     [activeProject, activeFile, focusTarget?.line, handleNavigateLocation, notify]
   );
 
-  const handleExportOverlay = async () => {
+  const handleExportOverlay = async (opts?: { commit?: string; force?: boolean }) => {
     if (!activeProject) return;
     try {
-      const res = await api.exportOverlay(activeProject.id);
+      const targetCommit = opts?.commit ?? (opts?.force ? undefined : viewCommit ?? undefined);
+      const res = await api.exportOverlay(activeProject.id, {
+        commit: targetCommit,
+        force: opts?.force,
+      });
+      if (!res.ok) {
+        setExportWarning(res.error);
+        setRightOpen(true);
+        setRightTab('notes');
+        return;
+      }
+      setExportWarning(null);
       const blob = new Blob([JSON.stringify(res.overlay, null, 2)], {
         type: 'application/json;charset=utf-8',
       });
@@ -1204,7 +1218,11 @@ export function App() {
       if (activeFile) {
         await loadFile(activeProject.id, activeFile, undefined, undefined, false);
       }
-      notify(`已叠加只读伴读层「${res.layer.name}」(${res.layer.annotationCount} 条)`);
+      if (res.commitAvailableLocally === false && res.layer.baseCommit) {
+        notify(`已叠加「${res.layer.name}」，提示：本地仓库暂无 @${res.layer.baseCommit}，请先 git fetch`);
+      } else {
+        notify(`已叠加只读伴读层「${res.layer.name}」(${res.layer.annotationCount} 条)`);
+      }
     } catch (err) {
       setErrorBanner((err as Error).message);
     }
@@ -1456,7 +1474,46 @@ export function App() {
               <GitCommitHorizontal size={13} />
               {gitInfo.branch ? `${gitInfo.branch}@` : ''}
               {gitInfo.commit}
+              {gitInfo.dirty ? ' · 有本地修改' : gitInfo.headPublished === false ? ' · 未推送' : ''}
               {commitChanged ? ' · 校准注释' : ''}
+            </button>
+          )}
+
+          {gitInfo?.upstreamCommit && (
+            <button
+              type="button"
+              className={`btn ${viewCommit === gitInfo.upstreamCommit ? 'btn-icon-active' : ''}`}
+              style={{
+                fontSize: 11.5,
+                padding: '4px 9px',
+                borderColor:
+                  viewCommit === gitInfo.upstreamCommit
+                    ? 'rgba(167, 139, 250, 0.55)'
+                    : undefined,
+                color:
+                  viewCommit === gitInfo.upstreamCommit
+                    ? '#ddd6fe'
+                    : 'var(--text-secondary)',
+                background:
+                  viewCommit === gitInfo.upstreamCommit
+                    ? 'rgba(139, 92, 246, 0.16)'
+                    : undefined,
+              }}
+              onClick={() =>
+                void handleViewAtCommit(
+                  viewCommit === gitInfo.upstreamCommit ? null : gitInfo.upstreamCommit!
+                )
+              }
+              title={
+                viewCommit === gitInfo.upstreamCommit
+                  ? `已锁定远端基线 ${gitInfo.upstreamRef}@${gitInfo.upstreamCommit}（忽略本地工作区修改），点击切回工作区`
+                  : `锁定远端基线 ${gitInfo.upstreamRef ?? 'origin'}@${gitInfo.upstreamCommit} 只读查看，完全屏蔽本地工作区修改`
+              }
+            >
+              {viewCommit === gitInfo.upstreamCommit ? <Lock size={12} /> : <LockOpen size={12} />}
+              {viewCommit === gitInfo.upstreamCommit
+                ? `已锁定远端 @${gitInfo.upstreamCommit}`
+                : `锁定远端 (${gitInfo.upstreamRef ?? 'origin'})`}
             </button>
           )}
 
@@ -1769,7 +1826,10 @@ export function App() {
                   fileAnnotations={fileAnnotations}
                   overlays={overlays}
                   viewCommit={viewCommit}
-                  onExportOverlay={() => void handleExportOverlay()}
+                  upstreamCommit={gitInfo?.upstreamCommit}
+                  exportWarning={exportWarning}
+                  onExportOverlay={(opts) => void handleExportOverlay(opts)}
+                  onDismissExportWarning={() => setExportWarning(null)}
                   onImportOverlayFile={(f) => void handleImportOverlayFile(f)}
                   onToggleOverlay={(id, en) => void handleToggleOverlay(id, en)}
                   onDeleteOverlay={(id) => void handleDeleteOverlay(id)}

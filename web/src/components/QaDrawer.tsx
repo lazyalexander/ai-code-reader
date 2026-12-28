@@ -31,7 +31,10 @@ interface QaDrawerProps {
   fileAnnotations: Annotation[];
   overlays: OverlayLayer[];
   viewCommit: string | null;
-  onExportOverlay: () => void;
+  upstreamCommit?: string | null;
+  exportWarning?: string | null;
+  onExportOverlay: (opts?: { commit?: string; force?: boolean }) => void;
+  onDismissExportWarning?: () => void;
   onImportOverlayFile: (file: File) => void;
   onToggleOverlay: (layerId: string, enabled: boolean) => void;
   onDeleteOverlay: (layerId: string) => void;
@@ -68,7 +71,10 @@ export function QaDrawer({
   fileAnnotations,
   overlays,
   viewCommit,
+  upstreamCommit,
+  exportWarning,
   onExportOverlay,
+  onDismissExportWarning,
   onImportOverlayFile,
   onToggleOverlay,
   onDeleteOverlay,
@@ -460,7 +466,7 @@ export function QaDrawer({
                   className="btn"
                   style={{ fontSize: 11, padding: '2px 7px' }}
                   title="把当前笔记导出为绑定 Git commit 的 .overlay.json 伴读包"
-                  onClick={onExportOverlay}
+                  onClick={() => onExportOverlay()}
                 >
                   <Download size={11} />
                   导出包
@@ -489,6 +495,54 @@ export function QaDrawer({
               </div>
             </div>
 
+            {exportWarning && (
+              <div
+                style={{
+                  padding: '7px 8px',
+                  borderRadius: 7,
+                  border: '1px solid rgba(251, 191, 36, 0.45)',
+                  background: 'var(--amber-soft)',
+                  color: 'var(--amber)',
+                  fontSize: 11.5,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <span>{exportWarning}</span>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {upstreamCommit && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      onClick={() => onExportOverlay({ commit: upstreamCommit })}
+                    >
+                      改用远端基线 @{upstreamCommit} 导出
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    onClick={() => onExportOverlay({ force: true })}
+                  >
+                    仍按本地导出
+                  </button>
+                  {onDismissExportWarning && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11, padding: '2px 6px' }}
+                      onClick={onDismissExportWarning}
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {overlays.length === 0 ? (
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 可将笔记导出为绑定 Git 版本的 <code>.overlay.json</code>，或导入他人的伴读包叠在当前代码上查看。
@@ -504,7 +558,10 @@ export function QaDrawer({
                         checked={layer.enabled}
                         onChange={(e) => onToggleOverlay(layer.id, e.target.checked)}
                       />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+                      <span
+                        style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}
+                        title={layer.remoteUrl ? `来源: ${layer.remoteUrl}` : undefined}
+                      >
                         {layer.name}
                       </span>
                       <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>

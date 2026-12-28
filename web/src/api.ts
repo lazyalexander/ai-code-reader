@@ -186,21 +186,41 @@ export const api = {
     return requestJson(`/api/annotations/${id}`, { method: 'DELETE' });
   },
 
-  exportOverlay(
+  async exportOverlay(
     projectId: string,
-    name?: string
-  ): Promise<{ overlay: AnnotationOverlayFile; sidecarPath: string }> {
-    return requestJson(`/api/projects/${projectId}/overlays/export`, {
+    opts: { name?: string; commit?: string; force?: boolean } = {}
+  ): Promise<
+    | { ok: true; overlay: AnnotationOverlayFile; sidecarPath: string }
+    | { ok: false; code: 'UNPUBLISHED_LOCAL_CHANGES'; error: string; gitInfo: GitHeadInfo }
+  > {
+    const res = await fetch(`/api/projects/${projectId}/overlays/export`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(opts),
     });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 409 && body.code === 'UNPUBLISHED_LOCAL_CHANGES') {
+      return {
+        ok: false,
+        code: 'UNPUBLISHED_LOCAL_CHANGES',
+        error: body.error || '当前本地存在未入库修改',
+        gitInfo: body.gitInfo as GitHeadInfo,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(body.error || `HTTP ${res.status}`);
+    }
+    return {
+      ok: true,
+      overlay: body.overlay as AnnotationOverlayFile,
+      sidecarPath: body.sidecarPath as string,
+    };
   },
 
   importOverlay(
     projectId: string,
     payload: { overlay?: unknown; filePath?: string; name?: string }
-  ): Promise<{ layer: OverlayLayer; overlays: OverlayLayer[] }> {
+  ): Promise<{ layer: OverlayLayer; overlays: OverlayLayer[]; commitAvailableLocally?: boolean }> {
     return requestJson(`/api/projects/${projectId}/overlays/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
