@@ -5,11 +5,17 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { hashSnippet, ReaderDatabase } from './db.js';
 import { listAllFiles, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import type { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
   computeFileReadingOrder,
   type PyDepGraph,
 } from './pyAnalyzer.js';
+import {
+  findSymbolUsageInText,
+  parseSymbolQuery,
+  resolveSymbolWithContext,
+} from './symbolResolver.js';
 
 describe('fsReader security & validation', () => {
   it('blocks path traversal and symlink escape outside project root', () => {
@@ -172,6 +178,56 @@ describe('ReaderDatabase.updateAnnotationContent', () => {
       assert.equal(updated.codeSnippet, ann.codeSnippet);
       assert.equal(updated.sourceType, 'user_note');
       assert.equal(db.updateAnnotationContent('non-existent', { title: 'X' }), null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('symbolResolver', () => {
+  it('parses dotted calls and locates exact leaf column near anchor line', () => {
+    const parsed = parseSymbolQuery('self.engine_core.add_request_async(child_request)');
+    assert.ok(parsed);
+    assert.equal(parsed.leaf, 'add_request_async');
+    assert.equal(parsed.receiver, 'engine_core');
+
+    const content = [
+      'class AsyncLLM:',
+      '    async def add_request(self):',
+      '        await self.engine_core.add_request_async(req)',
+      '        return True',
+    ].join('\n');
+    const usage = findSymbolUsageInText(content, parsed, 3);
+    assert.ok(usage);
+    assert.equal(usage.line, 3);
+    assert.equal(content.split('\n')[2].slice(usage.column - 1, usage.column - 1 + 17), 'add_request_async');
+  });
+
+  it('falls back to rg definition search when LSP has no hit', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-sym-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'pkg'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'pkg/caller.py'),
+        'def run(client):\n    return client.add_request_async()\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'pkg/core_client.py'),
+        'class EngineCoreClient:\n    async def add_request_async(self):\n        pass\n',
+        'utf8'
+      );
+      const fakeLsp = {
+        definition: async () => [],
+      } as unknown as LspManager;
+
+      const res = await resolveSymbolWithContext(tmpDir, fakeLsp, 'self.engine_core.add_request_async()', [
+        { filePath: 'pkg/caller.py', line: 2 },
+      ]);
+      assert.equal(res.resolvedBy, 'rg');
+      assert.equal(res.locations.length, 1);
+      assert.equal(res.locations[0].filePath, 'pkg/core_client.py');
+      assert.equal(res.locations[0].startLine, 2);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

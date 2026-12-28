@@ -30,6 +30,7 @@ import {
   extractPyDepGraph,
   type PyDepGraph,
 } from './pyAnalyzer.js';
+import { resolveSymbolWithContext } from './symbolResolver.js';
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -378,6 +379,41 @@ app.get('/api/projects/:id/search', (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q : '';
   const matches = searchRepo(project.rootPath, q);
   res.json({ matches });
+});
+
+app.post('/api/projects/:id/resolve-symbol', async (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const schema = z.object({
+    symbol: z.string().min(1).max(240),
+    anchors: z
+      .array(
+        z.object({
+          filePath: z.string().min(1),
+          line: z.number().int().positive().optional(),
+        })
+      )
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const result = await resolveSymbolWithContext(
+      project.rootPath,
+      lspManager,
+      parsed.data.symbol,
+      parsed.data.anchors ?? []
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });
 
 // --- Plans & Steps ---

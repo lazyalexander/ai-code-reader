@@ -85,7 +85,7 @@ export function buildPrompt(input: AgyRunInput): string {
     ...ctxLines,
     '',
     ...guardrails,
-    `3. Answer the user's question concisely with exact file paths and line numbers. Only call "upsert_annotation" if the user explicitly asks to save a note.`,
+    `3. Answer the user's question concisely with exact file paths and line numbers (prefer clickable markdown links like [Symbol](file://${project.rootPath}/rel/path.py#L123) when citing key classes, methods, or files). Only call "upsert_annotation" if the user explicitly asks to save a note.`,
     '',
     `User Question: ${prompt}`,
   ].join('\n');

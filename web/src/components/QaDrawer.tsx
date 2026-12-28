@@ -1,136 +1,17 @@
 import { BookmarkPlus, CheckCircle2, HelpCircle, Loader2, Pencil, Send, Square, Trash2 } from 'lucide-react';
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import {
+  allowFileUrlTransform,
+  extractFileAnchorsFromMd,
+  MarkdownJumpContext,
+  type MarkdownJumpContextValue,
+  STABLE_MD_COMPONENTS,
+  type SymbolAnchor,
+} from '../markdownLinks';
 import type { Annotation, QaMessage } from '../types';
 import type { CodeSelection } from './CodeViewer';
 import { ModelSelect } from './ModelSelect';
-
-interface QaJumpContextValue {
-  qaId?: string;
-  rootPath?: string;
-  jump: (filePath: string, line?: number, sourceQaId?: string) => void;
-}
-
-const QaCardIdContext = createContext<QaJumpContextValue>({
-  jump: () => {},
-});
-
-const InsideLinkContext = createContext(false);
-
-function allowFileUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (/^file:\/\//i.test(trimmed)) return trimmed;
-  if (/^(https?:|mailto:|#)/i.test(trimmed)) return trimmed;
-  return '';
-}
-
-function parseFileUrl(rawUrl: string, rootPath?: string): { filePath: string; line?: number } | null {
-  const trimmed = rawUrl.trim();
-  if (!/^file:\/\//i.test(trimmed)) return null;
-  let pathPart = trimmed.replace(/^file:\/\//i, '');
-  let line: number | undefined;
-  const hashIdx = pathPart.indexOf('#');
-  if (hashIdx >= 0) {
-    const hash = pathPart.slice(hashIdx + 1);
-    pathPart = pathPart.slice(0, hashIdx);
-    const lm = hash.match(/^L?(\d+)/i);
-    if (lm) line = Number(lm[1]);
-  }
-  const lineColonMatch = pathPart.match(/:(\d+)(?:-\d+)?$/);
-  if (lineColonMatch) {
-    line = line ?? Number(lineColonMatch[1]);
-    pathPart = pathPart.slice(0, -lineColonMatch[0].length);
-  }
-  try {
-    pathPart = decodeURIComponent(pathPart);
-  } catch {
-    // keep raw pathPart
-  }
-  if (rootPath) {
-    const normRoot = rootPath.replace(/\/+$/, '');
-    if (pathPart.startsWith(normRoot + '/')) {
-      pathPart = pathPart.slice(normRoot.length + 1);
-    }
-  }
-  if (!pathPart) return null;
-  return { filePath: pathPart, line };
-}
-
-function InlineMarkdownLink({
-  href,
-  children,
-}: {
-  href?: string;
-  children?: ReactNode;
-}) {
-  const { qaId, rootPath, jump } = useContext(QaCardIdContext);
-  const parsed = href ? parseFileUrl(href, rootPath) : null;
-  if (parsed) {
-    return (
-      <InsideLinkContext.Provider value={true}>
-        <button
-          type="button"
-          className="md-file-link"
-          title={`跳转到 ${parsed.filePath}${parsed.line ? `:${parsed.line}` : ''}`}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            jump(parsed.filePath, parsed.line, qaId);
-          }}
-        >
-          {children}
-        </button>
-      </InsideLinkContext.Provider>
-    );
-  }
-  if (!href) {
-    return (
-      <span
-        onClick={(e) => {
-          e.preventDefault();
-        }}
-      >
-        {children}
-      </span>
-    );
-  }
-  return (
-    <a href={href} target="_blank" rel="noopener noreferrer">
-      {children}
-    </a>
-  );
-}
-
-function InlineMarkdownCode({ className, children, ...props }: { className?: string; children?: ReactNode }) {
-  const { qaId, jump } = useContext(QaCardIdContext);
-  const insideLink = useContext(InsideLinkContext);
-  const isBlock = !!className?.includes('language-');
-  if (!isBlock && !insideLink) {
-    const text = String(children ?? '').replace(/\n$/, '');
-    const ref = parseFileRef(text);
-    if (ref) {
-      return (
-        <button
-          type="button"
-          className="md-file-link"
-          title={`跳转到 ${ref.filePath}${ref.line ? `:${ref.line}` : ''}`}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => jump(ref.filePath, ref.line, qaId)}
-        >
-          {text}
-        </button>
-      );
-    }
-  }
-  return (
-    <code className={className} {...props}>
-      {children}
-    </code>
-  );
-}
-
-const STABLE_MD_COMPONENTS = { code: InlineMarkdownCode, a: InlineMarkdownLink };
 
 export type RightPaneTab = 'qa' | 'notes' | 'diagrams';
 
@@ -159,19 +40,9 @@ interface QaDrawerProps {
   onPromoteQaToAnnotation: (qa: QaMessage) => void;
   onJumpToLine: (line: number) => void;
   onJumpToFileLine: (filePath: string, line?: number) => void;
+  onJumpToSymbol?: (symbol: string, anchors: SymbolAnchor[]) => void;
   onUpdateAnnotation: (id: string, patch: { title: string; contentMd: string }) => Promise<void>;
   onDeleteAnnotation: (id: string) => void;
-}
-
-const FILE_LINE_RE = /^([a-zA-Z0-9_.\-/]+\.(?:pyi?|tsx?|jsx?|rs|go|cpp|cc|cxx|cu|cuh|c|hpp|h|md|json|ya?ml|toml|sql|css|html|sh))(?::L?(\d+)(?:-\d+)?)?$/;
-
-function parseFileRef(text: string): { filePath: string; line?: number } | null {
-  const trimmed = text.trim();
-  const m = trimmed.match(FILE_LINE_RE);
-  if (!m) return null;
-  // Require either a directory slash or explicit line number so bare words like "main.py" don't over-match unless clear
-  if (!m[1].includes('/') && !m[2]) return null;
-  return { filePath: m[1], line: m[2] ? Number(m[2]) : undefined };
 }
 
 export function QaDrawer({
@@ -199,6 +70,7 @@ export function QaDrawer({
   onPromoteQaToAnnotation,
   onJumpToLine,
   onJumpToFileLine,
+  onJumpToSymbol,
   onUpdateAnnotation,
   onDeleteAnnotation,
 }: QaDrawerProps) {
@@ -213,19 +85,32 @@ export function QaDrawer({
   const qaScrollRef = useRef<HTMLDivElement | null>(null);
   const onJumpToFileLineRef = useRef(onJumpToFileLine);
   onJumpToFileLineRef.current = onJumpToFileLine;
+  const onJumpToSymbolRef = useRef(onJumpToSymbol);
+  onJumpToSymbolRef.current = onJumpToSymbol;
+
+  const preserveScrollJump = (sourceQaId: string | undefined, fn: () => void) => {
+    const savedTop = qaScrollRef.current?.scrollTop ?? null;
+    if (sourceQaId) setPinnedQaId(sourceQaId);
+    fn();
+    if (savedTop !== null) {
+      requestAnimationFrame(() => {
+        if (qaScrollRef.current) {
+          qaScrollRef.current.scrollTop = savedTop;
+        }
+      });
+    }
+  };
 
   const triggerFileJump = useMemo(
     () => (filePath: string, line?: number, sourceQaId?: string) => {
-      const savedTop = qaScrollRef.current?.scrollTop ?? null;
-      if (sourceQaId) setPinnedQaId(sourceQaId);
-      onJumpToFileLineRef.current(filePath, line);
-      if (savedTop !== null) {
-        requestAnimationFrame(() => {
-          if (qaScrollRef.current) {
-            qaScrollRef.current.scrollTop = savedTop;
-          }
-        });
-      }
+      preserveScrollJump(sourceQaId, () => onJumpToFileLineRef.current(filePath, line));
+    },
+    []
+  );
+
+  const triggerSymbolJump = useMemo(
+    () => (symbol: string, anchors: SymbolAnchor[], sourceQaId?: string) => {
+      preserveScrollJump(sourceQaId, () => onJumpToSymbolRef.current?.(symbol, anchors));
     },
     []
   );
@@ -255,9 +140,18 @@ export function QaDrawer({
     return qaMessages;
   }, [qaScope, activeFile, qaMessages, pinnedQaId]);
 
-  const streamingCtx = useMemo<QaJumpContextValue>(
-    () => ({ rootPath: projectRootPath ?? undefined, jump: triggerFileJump }),
-    [projectRootPath, triggerFileJump]
+  const streamingCtx = useMemo<MarkdownJumpContextValue>(
+    () => ({
+      rootPath: projectRootPath ?? undefined,
+      anchors: extractFileAnchorsFromMd(
+        streamingText,
+        projectRootPath ?? undefined,
+        activeFile ? [{ filePath: activeFile }] : []
+      ),
+      onJumpFile: triggerFileJump,
+      onJumpSymbol: onJumpToSymbol ? triggerSymbolJump : undefined,
+    }),
+    [projectRootPath, streamingText, activeFile, triggerFileJump, triggerSymbolJump, onJumpToSymbol]
   );
 
   const startEdit = (ann: Annotation) => {
@@ -387,11 +281,11 @@ export function QaDrawer({
                 </div>
                 {streamingText && (
                   <div className="markdown-body">
-                    <QaCardIdContext.Provider value={streamingCtx}>
+                    <MarkdownJumpContext.Provider value={streamingCtx}>
                       <Markdown urlTransform={allowFileUrlTransform} components={STABLE_MD_COMPONENTS}>
                         {streamingText}
                       </Markdown>
-                    </QaCardIdContext.Provider>
+                    </MarkdownJumpContext.Provider>
                   </div>
                 )}
               </div>
@@ -447,11 +341,22 @@ export function QaDrawer({
                   </button>
                 )}
                 <div className="markdown-body" style={{ color: '#c9d1d9' }}>
-                  <QaCardIdContext.Provider value={{ qaId: qa.id, rootPath: projectRootPath ?? undefined, jump: triggerFileJump }}>
+                  <MarkdownJumpContext.Provider
+                    value={{
+                      qaId: qa.id,
+                      rootPath: projectRootPath ?? undefined,
+                      anchors: extractFileAnchorsFromMd(qa.answerMd, projectRootPath ?? undefined, [
+                        ...(qa.filePath ? [{ filePath: qa.filePath, line: qa.startLine ?? undefined }] : []),
+                        ...(activeFile ? [{ filePath: activeFile }] : []),
+                      ]),
+                      onJumpFile: triggerFileJump,
+                      onJumpSymbol: onJumpToSymbol ? triggerSymbolJump : undefined,
+                    }}
+                  >
                     <Markdown urlTransform={allowFileUrlTransform} components={STABLE_MD_COMPONENTS}>
                       {qa.answerMd}
                     </Markdown>
-                  </QaCardIdContext.Provider>
+                  </MarkdownJumpContext.Provider>
                 </div>
                 {qa.filePath && qa.startLine && (
                   <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>

@@ -1125,6 +1125,43 @@ export function App() {
     [activeProject, activeFile, repoFiles, loadFile, triggerFocus]
   );
 
+  const handleJumpToSymbol = useCallback(
+    async (symbol: string, anchors: Array<{ filePath: string; line?: number }>) => {
+      if (!activeProject) return;
+      const mergedAnchors = [
+        ...anchors,
+        ...(activeFile ? [{ filePath: activeFile, line: focusTarget?.line ?? undefined }] : []),
+      ];
+      try {
+        const res = await api.resolveSymbol(activeProject.id, {
+          symbol,
+          anchors: mergedAnchors,
+        });
+        if (res.locations.length === 0) {
+          notify(`未找到「${symbol}」的源码定义`);
+          return;
+        }
+        const first = res.locations[0];
+        if (res.locations.length > 1) {
+          setRefsState({
+            open: true,
+            title: `符号定义: ${res.query}`,
+            locations: res.locations,
+            loading: false,
+          });
+        }
+        await handleNavigateLocation(
+          first,
+          activeFile ?? first.filePath,
+          focusTarget?.line ?? 1
+        );
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+      }
+    },
+    [activeProject, activeFile, focusTarget?.line, handleNavigateLocation, notify]
+  );
+
   const handleCloseTab = (fp: string) => {
     setOpenFiles((prev) => {
       const idx = prev.indexOf(fp);
@@ -1655,6 +1692,7 @@ export function App() {
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
                   onJumpToLine={(ln) => triggerFocus(ln)}
                   onJumpToFileLine={handleJumpToFileLine}
+                  onJumpToSymbol={(sym, anchors) => void handleJumpToSymbol(sym, anchors)}
                   onUpdateAnnotation={handleUpdateAnnotation}
                   onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 />

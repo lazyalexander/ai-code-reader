@@ -125,6 +125,20 @@ export const api = {
     return requestJson(`/api/projects/${projectId}/search?${params.toString()}`);
   },
 
+  resolveSymbol(
+    projectId: string,
+    payload: {
+      symbol: string;
+      anchors: Array<{ filePath: string; line?: number }>;
+    }
+  ): Promise<{ locations: LspLocation[]; resolvedBy: 'pyright' | 'rg' | 'none'; query: string }> {
+    return requestJson(`/api/projects/${projectId}/resolve-symbol`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
   updateStepStatus(stepId: string, status: StepStatus): Promise<{ step: PlanStep }> {
     return requestJson(`/api/steps/${stepId}`, {
       method: 'PATCH',
