@@ -1565,7 +1565,7 @@ export function App() {
                 style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 12 }}
                 value={repoPathInput}
                 onChange={(e) => setRepoPathInput(e.target.value)}
-                placeholder="输入本地仓库绝对路径，如 /path/to/repo"
+                placeholder="输入本地仓库路径，或 GitHub 地址 (如 owner/repo)"
               />
               <button className="btn btn-primary" type="submit">
                 打开
@@ -1870,7 +1870,7 @@ export function App() {
               style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12.5, padding: '8px 12px' }}
               value={repoPathInput}
               onChange={(e) => setRepoPathInput(e.target.value)}
-              placeholder="输入本地代码仓库绝对路径，如 /path/to/repo"
+              placeholder="输入本地仓库路径，或 GitHub 地址 (如 vllm-project/vllm)"
             />
             <button className="btn btn-primary" type="submit" style={{ padding: '8px 14px' }}>
               <FolderGit2 size={14} />

@@ -213,6 +213,18 @@ export class ReaderDatabase {
         visited_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS github_file_cache (
+        cache_key TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS github_tree_cache (
+        cache_key TEXT PRIMARY KEY,
+        files_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_trail_project_time
         ON reading_trail(project_id, visited_at DESC);
     `);
@@ -249,7 +261,7 @@ export class ReaderDatabase {
   }
 
   getProjectByRootPath(rootPath: string): Project | null {
-    const resolved = path.resolve(rootPath);
+    const resolved = rootPath.startsWith('github://') ? rootPath : path.resolve(rootPath);
     const row = this.db
       .prepare('SELECT * FROM projects WHERE root_path = ?')
       .get(resolved) as Record<string, unknown> | undefined;
@@ -257,7 +269,7 @@ export class ReaderDatabase {
   }
 
   upsertProject(rootPath: string, name?: string): Project {
-    const resolved = path.resolve(rootPath);
+    const resolved = rootPath.startsWith('github://') ? rootPath : path.resolve(rootPath);
     const existing = this.getProjectByRootPath(resolved);
     const now = nowIso();
     if (existing) {
@@ -268,7 +280,11 @@ export class ReaderDatabase {
     }
 
     const id = randomUUID();
-    const projectName = name || path.basename(resolved);
+    const projectName =
+      name ||
+      (resolved.startsWith('github://')
+        ? resolved.replace(/^github:\/\//, '')
+        : path.basename(resolved));
     this.db
       .prepare(
         'INSERT INTO projects (id, name, root_path, agy_conversation_id, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)'
@@ -1182,6 +1198,45 @@ export class ReaderDatabase {
     if (!existing) return { deleted: false };
     this.db.prepare('DELETE FROM overlay_layers WHERE id = ?').run(id);
     return { deleted: true, projectId: existing.projectId };
+  }
+
+  // --- GitHub Cache ---
+
+  getCachedGitHubFile(cacheKey: string): string | null {
+    const row = this.db
+      .prepare('SELECT content FROM github_file_cache WHERE cache_key = ?')
+      .get(cacheKey) as { content: string } | undefined;
+    return row ? row.content : null;
+  }
+
+  setCachedGitHubFile(cacheKey: string, content: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO github_file_cache (cache_key, content, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET content = excluded.content, created_at = excluded.created_at`
+      )
+      .run(cacheKey, content, nowIso());
+  }
+
+  getCachedGitHubTree(cacheKey: string): string[] | null {
+    const row = this.db
+      .prepare('SELECT files_json FROM github_tree_cache WHERE cache_key = ?')
+      .get(cacheKey) as { files_json: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.files_json) as string[];
+    } catch {
+      return null;
+    }
+  }
+
+  setCachedGitHubTree(cacheKey: string, files: string[]): void {
+    this.db
+      .prepare(
+        `INSERT INTO github_tree_cache (cache_key, files_json, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET files_json = excluded.files_json, created_at = excluded.created_at`
+      )
+      .run(cacheKey, JSON.stringify(files), nowIso());
   }
 }
 

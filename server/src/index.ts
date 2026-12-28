@@ -26,6 +26,14 @@ import {
   searchRepo,
   validateRange,
 } from './fsReader.js';
+import {
+  buildTreeEntriesFromPaths,
+  fetchGitHubHeadInfo,
+  fetchGitHubRawFile,
+  fetchGitHubTreeFiles,
+  isGitHubVirtualPath,
+  parseGitHubOwnerRepo,
+} from './githubReader.js';
 import { LspManager } from './lspManager.js';
 import { McpHttpRouter } from './mcpServer.js';
 import {
@@ -107,8 +115,63 @@ app.get('/api/projects', (_req, res) => {
   res.json({ projects: db.listProjects() });
 });
 
+function getOrFetchGitHubTree(owner: string, repo: string, commit: string): string[] {
+  const key = `${owner}/${repo}@${commit}`;
+  const cached = db.getCachedGitHubTree(key);
+  if (cached) return cached;
+  const files = fetchGitHubTreeFiles(owner, repo, commit);
+  db.setCachedGitHubTree(key, files);
+  return files;
+}
+
+function getOrFetchGitHubFile(
+  owner: string,
+  repo: string,
+  commit: string,
+  relPath: string
+): { path: string; totalLines: number; startLine: number; endLine: number; content: string; commit: string } {
+  const cleanRel = relPath.replace(/^\/+/, '');
+  const key = `${owner}/${repo}@${commit}:${cleanRel}`;
+  let content = db.getCachedGitHubFile(key);
+  if (content === null) {
+    content = fetchGitHubRawFile(owner, repo, commit, cleanRel);
+    db.setCachedGitHubFile(key, content);
+  }
+  const lines = content.split(/\r?\n/);
+  return {
+    path: cleanRel,
+    totalLines: lines.length,
+    startLine: 1,
+    endLine: lines.length,
+    content,
+    commit,
+  };
+}
+
+function getProjectGitInfo(project: NonNullable<ReturnType<typeof db.getProject>>) {
+  if (isGitHubVirtualPath(project.rootPath)) {
+    const ghRef = parseGitHubOwnerRepo(project.rootPath);
+    if (ghRef) {
+      try {
+        return fetchGitHubHeadInfo(ghRef.owner, ghRef.repo);
+      } catch {
+        return {
+          commit: project.pinnedCommit,
+          branch: 'main',
+          dirty: false,
+          remoteUrl: `https://github.com/${ghRef.owner}/${ghRef.repo}`,
+          upstreamRef: 'origin/main',
+          upstreamCommit: project.pinnedCommit,
+          headPublished: true,
+        };
+      }
+    }
+  }
+  return getGitHeadInfo(project.rootPath);
+}
+
 function buildProjectBundle(projectInput: NonNullable<ReturnType<typeof db.getProject>>) {
-  const gitInfo = getGitHeadInfo(projectInput.rootPath);
+  const gitInfo = getProjectGitInfo(projectInput);
   let project = projectInput;
   if (!project.pinnedCommit && gitInfo.commit) {
     project = db.setProjectPinnedCommit(project.id, gitInfo.commit) ?? project;
@@ -143,6 +206,20 @@ app.post('/api/projects', (req, res) => {
   }
 
   try {
+    const ghRef = parseGitHubOwnerRepo(parsed.data.rootPath);
+    if (ghRef && !fs.existsSync(parsed.data.rootPath)) {
+      const ghInfo = fetchGitHubHeadInfo(ghRef.owner, ghRef.repo);
+      if (ghInfo.commit) {
+        getOrFetchGitHubTree(ghRef.owner, ghRef.repo, ghInfo.commit);
+      }
+      const project = db.upsertProject(
+        `github://${ghRef.owner}/${ghRef.repo}`,
+        parsed.data.name || `${ghRef.owner}/${ghRef.repo}`
+      );
+      res.json(buildProjectBundle(project));
+      return;
+    }
+
     // Verify directory exists and is readable
     listTree(parsed.data.rootPath, '', 1);
     const project = db.upsertProject(parsed.data.rootPath, parsed.data.name);
@@ -303,6 +380,14 @@ app.get('/api/projects/:id/tree', (req, res) => {
   const dir = typeof req.query.dir === 'string' ? req.query.dir : '';
   const depth = Math.min(4, Math.max(1, Number(req.query.depth || 2)));
   try {
+    if (isGitHubVirtualPath(project.rootPath)) {
+      const ghRef = parseGitHubOwnerRepo(project.rootPath);
+      const commit = project.pinnedCommit || 'HEAD';
+      if (!ghRef) throw new Error('Invalid GitHub repository');
+      const allPaths = getOrFetchGitHubTree(ghRef.owner, ghRef.repo, commit);
+      res.json({ entries: buildTreeEntriesFromPaths(allPaths, dir) });
+      return;
+    }
     const entries = listTree(project.rootPath, dir, depth);
     res.json({ entries });
   } catch (err) {
@@ -317,6 +402,14 @@ app.get('/api/projects/:id/files', (req, res) => {
     return;
   }
   try {
+    if (isGitHubVirtualPath(project.rootPath)) {
+      const ghRef = parseGitHubOwnerRepo(project.rootPath);
+      const commit = project.pinnedCommit || 'HEAD';
+      if (!ghRef) throw new Error('Invalid GitHub repository');
+      const files = getOrFetchGitHubTree(ghRef.owner, ghRef.repo, commit);
+      res.json({ files, total: files.length });
+      return;
+    }
     const files = listAllFiles(project.rootPath);
     res.json({ files, total: files.length });
   } catch (err) {
@@ -341,9 +434,29 @@ app.get('/api/projects/:id/file', (req, res) => {
   const startLine = req.query.startLine ? Number(req.query.startLine) : undefined;
   const endLine = req.query.endLine ? Number(req.query.endLine) : undefined;
   try {
-    const file = commit
-      ? readFileAtCommit(project.rootPath, commit, relPath)
-      : readFileSlice(project.rootPath, relPath, startLine, endLine);
+    let file: { path: string; totalLines: number; startLine: number; endLine: number; content: string; commit?: string };
+    if (isGitHubVirtualPath(project.rootPath)) {
+      const ghRef = parseGitHubOwnerRepo(project.rootPath);
+      if (!ghRef) throw new Error('Invalid GitHub repository');
+      file = getOrFetchGitHubFile(ghRef.owner, ghRef.repo, commit || project.pinnedCommit || 'HEAD', relPath);
+    } else if (commit) {
+      if (commitExists(project.rootPath, commit)) {
+        file = readFileAtCommit(project.rootPath, commit, relPath);
+      } else {
+        // Fallback to GitHub API when commit is missing locally (e.g. un-fetched overlay commit)
+        const gitInfo = getGitHeadInfo(project.rootPath);
+        const overlayRemote = db
+          .listOverlayLayers(project.id)
+          .find((l) => l.baseCommit === commit && l.remoteUrl)?.remoteUrl;
+        const ghRef = parseGitHubOwnerRepo(overlayRemote || gitInfo.remoteUrl || '');
+        if (!ghRef) {
+          throw new Error(`本地仓库缺少提交 @${commit}，且未检测到 GitHub 远端地址，请先 git fetch`);
+        }
+        file = getOrFetchGitHubFile(ghRef.owner, ghRef.repo, commit, relPath);
+      }
+    } else {
+      file = readFileSlice(project.rootPath, relPath, startLine, endLine);
+    }
     const rawAnnotations = db.listAnnotations(project.id, file.path);
     const fullView = commit !== undefined || (startLine === undefined && endLine === undefined);
 

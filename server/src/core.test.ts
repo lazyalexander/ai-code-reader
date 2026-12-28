@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { buildTreeEntriesFromPaths, parseGitHubOwnerRepo } from './githubReader.js';
 import { hashSnippet, ReaderDatabase } from './db.js';
 import { commitExists, getGitHeadInfo, listAllFiles, normalizeRemoteUrl, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import type { LspManager } from './lspManager.js';
@@ -305,6 +306,42 @@ describe('readFileAtCommit & overlayLayers', () => {
       const del = db.deleteOverlayLayer(layer.id);
       assert.equal(del.deleted, true);
       assert.equal(db.listOverlayLayers(project.id).length, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('githubReader & cache', () => {
+  it('parses GitHub URLs and builds tree entries from flat paths', () => {
+    assert.deepEqual(parseGitHubOwnerRepo('https://github.com/vllm-project/vllm'), {
+      owner: 'vllm-project',
+      repo: 'vllm',
+    });
+    assert.deepEqual(parseGitHubOwnerRepo('vllm-project/vllm'), {
+      owner: 'vllm-project',
+      repo: 'vllm',
+    });
+    assert.equal(parseGitHubOwnerRepo('/Users/zhuzhuri/Projects/vllm'), null);
+
+    const entries = buildTreeEntriesFromPaths(
+      ['README.md', 'vllm/v1/core.py', 'vllm/v1/sched.py', 'vllm/__init__.py'],
+      'vllm'
+    );
+    assert.deepEqual(
+      entries.map((e) => `${e.type}:${e.name}`),
+      ['dir:v1', 'file:__init__.py']
+    );
+  });
+
+  it('caches GitHub file and tree payloads in SQLite', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-gh-'));
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      db.setCachedGitHubFile('o/r@abc:a.py', 'print(1)');
+      assert.equal(db.getCachedGitHubFile('o/r@abc:a.py'), 'print(1)');
+      db.setCachedGitHubTree('o/r@abc', ['a.py', 'b.py']);
+      assert.deepEqual(db.getCachedGitHubTree('o/r@abc'), ['a.py', 'b.py']);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
