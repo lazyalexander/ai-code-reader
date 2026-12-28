@@ -1106,6 +1106,25 @@ export function App() {
     [activeProject, activeRouteKey, plans, fileGuides, activeStepId, activeFile, loadFile]
   );
 
+  const handleJumpToFileLine = useCallback(
+    (fp: string, ln?: number) => {
+      if (!activeProject) return;
+      const normRoot = activeProject.rootPath.replace(/\/+$/, '');
+      const stripped = fp.startsWith(normRoot + '/') ? fp.slice(normRoot.length + 1) : fp;
+      const resolved =
+        repoFiles.find((f) => f === stripped) ??
+        repoFiles.filter((f) => f.endsWith('/' + stripped)).sort((a, b) => a.length - b.length)[0] ??
+        stripped;
+      if (resolved === activeFile) {
+        setShowOverview(false);
+        triggerFocus(ln ?? 1);
+      } else {
+        void loadFile(activeProject.id, resolved, ln ?? 1, 1, true, 'search');
+      }
+    },
+    [activeProject, activeFile, repoFiles, loadFile, triggerFocus]
+  );
+
   const handleCloseTab = (fp: string) => {
     setOpenFiles((prev) => {
       const idx = prev.indexOf(fp);
@@ -1617,6 +1636,7 @@ export function App() {
                     />
                   }
                   activeFile={activeFile}
+                  projectRootPath={activeProject.rootPath}
                   selection={selection}
                   model={model}
                   onModelChange={handleDeepModelChange}
@@ -1634,13 +1654,7 @@ export function App() {
                   onCancelAsk={() => askAbortRef.current?.abort()}
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
                   onJumpToLine={(ln) => triggerFocus(ln)}
-                  onJumpToFileLine={(fp, ln) => {
-                    if (fp === activeFile) {
-                      triggerFocus(ln ?? 1);
-                    } else {
-                      void loadFile(activeProject.id, fp, ln ?? 1, 1, true, 'search');
-                    }
-                  }}
+                  onJumpToFileLine={handleJumpToFileLine}
                   onUpdateAnnotation={handleUpdateAnnotation}
                   onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                 />
