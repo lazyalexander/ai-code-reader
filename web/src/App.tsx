@@ -5,7 +5,6 @@ import {
   FolderPlus,
   GitCommitHorizontal,
   Keyboard,
-  ListOrdered,
   ListTree,
   PanelLeft,
   PanelRight,
@@ -16,13 +15,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { CodeViewer, type CodeSelection, type FocusTarget } from './components/CodeViewer';
+import { CurriculumPanel, type AskQuestionPayload } from './components/CurriculumPanel';
 import { DiagramPanel } from './components/DiagramPanel';
-import { FileGuidePanel } from './components/FileGuidePanel';
 import { FileTree } from './components/FileTree';
 import { OutlinePanel } from './components/OutlinePanel';
+import { ProjectOverview } from './components/ProjectOverview';
 import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
 import { QuickOpenModal } from './components/QuickOpenModal';
-import { ReadingPlanPanel } from './components/ReadingPlanPanel';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -69,7 +68,11 @@ export function App() {
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [repoPathInput, setRepoPathInput] = useState(DEFAULT_REPO_HINT);
 
-  const [leftTab, setLeftTab] = useState<'tree' | 'outline' | 'guide' | 'plan' | 'search'>('tree');
+  const [leftTab, setLeftTab] = useState<'tree' | 'outline' | 'guide' | 'search'>('tree');
+  const [showOverview, setShowOverview] = useState(false);
+  const [activeRouteKey, setActiveRouteKey] = useState('');
+  const [draftPrompt, setDraftPrompt] = useState<{ text: string; seq: number } | null>(null);
+  const draftSeqRef = useRef(0);
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(() => {
@@ -211,6 +214,7 @@ export function App() {
     ) => {
       try {
         const res = await api.getFile(projectId, filePath);
+        setShowOverview(false);
         setActiveFile(filePath);
         setOpenFiles((prev) =>
           prev.includes(filePath) ? prev : [...prev, filePath].slice(-12)
@@ -294,6 +298,13 @@ export function App() {
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
       setActiveStepId(bundle.context?.activeStepId ?? null);
+      if (bundle.plans.length > 0) {
+        setActiveRouteKey(`plan:${bundle.plans[0].id}`);
+      } else if ((bundle.fileGuides ?? []).length > 0) {
+        setActiveRouteKey(`guide:${bundle.fileGuides[0].id}`);
+      } else {
+        setActiveRouteKey('');
+      }
 
       api
         .getFileGuides(bundle.project.id)
@@ -307,6 +318,7 @@ export function App() {
       } else {
         setActiveFile(null);
         setFileContent('');
+        setShowOverview(true);
       }
     },
     [loadFile, loadRepoFiles]
@@ -345,7 +357,8 @@ export function App() {
             const rest = prev.filter((p) => p.id !== ev.plan.id);
             return [ev.plan, ...rest];
           });
-          setLeftTab('plan');
+          setActiveRouteKey(`plan:${ev.plan.id}`);
+          setLeftTab('guide');
           notify(`已生成阅读序列：${ev.plan.title}`);
         } else if (ev.type === 'step_updated') {
           setPlans((prev) =>
@@ -380,6 +393,8 @@ export function App() {
             const rest = prev.filter((g) => g.id !== ev.guide.id);
             return [ev.guide, ...rest];
           });
+          setActiveRouteKey(`guide:${ev.guide.id}`);
+          setLeftTab('guide');
         } else if (ev.type === 'guide_item_updated') {
           setFileGuides((prev) =>
             prev.map((g) =>
@@ -455,6 +470,13 @@ export function App() {
       setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
       setQaMessages(bundle.qaMessages);
+      if (bundle.plans.length > 0) {
+        setActiveRouteKey(`plan:${bundle.plans[0].id}`);
+      } else if ((bundle.fileGuides ?? []).length > 0) {
+        setActiveRouteKey(`guide:${bundle.fileGuides[0].id}`);
+      } else {
+        setActiveRouteKey('');
+      }
       api
         .getFileGuides(bundle.project.id)
         .then((res) => setSuggestedEntries(res.suggestedEntries))
@@ -467,6 +489,7 @@ export function App() {
       } else {
         setActiveFile(null);
         setFileContent('');
+        setShowOverview(true);
       }
     } catch (err) {
       setErrorBanner((err as Error).message);
@@ -732,6 +755,7 @@ export function App() {
         const rest = prev.filter((g) => g.id !== res.guide.id);
         return [res.guide, ...rest];
       });
+      setActiveRouteKey(`guide:${res.guide.id}`);
     } catch (err) {
       setErrorBanner((err as Error).message);
     } finally {
@@ -994,6 +1018,94 @@ export function App() {
     }
   };
 
+  const handleAskAboutQuestion = useCallback(
+    (payload: AskQuestionPayload) => {
+      if (!activeProject) return;
+      const line = payload.startLine ?? 1;
+      const symHint = payload.symbolName ? `（${payload.symbolName}）` : '';
+      const promptText = `关于路线「${payload.routeTitle}」中的 ${payload.filePath}${symHint}（${payload.reason}），我的疑问是：`;
+      draftSeqRef.current += 1;
+      setDraftPrompt({ text: promptText, seq: draftSeqRef.current });
+      setRightOpen(true);
+      setRightTab('qa');
+      void loadFile(activeProject.id, payload.filePath, line, 1, true, 'plan');
+      if (payload.startLine) {
+        setSelection({
+          filePath: payload.filePath,
+          startLine: payload.startLine,
+          endLine: payload.endLine ?? payload.startLine,
+          selectedText: '',
+        });
+      }
+    },
+    [activeProject, loadFile]
+  );
+
+  const handleResolveActiveFileQuestions = useCallback(async () => {
+    if (!activeFile) return;
+    const planIds: string[] = [];
+    const guideIds: string[] = [];
+    for (const p of plans) {
+      for (const s of p.steps) {
+        if (s.filePath === activeFile && s.status === 'question') planIds.push(s.id);
+      }
+    }
+    for (const g of fileGuides) {
+      for (const it of g.items) {
+        if (it.filePath === activeFile && it.status === 'question') guideIds.push(it.id);
+      }
+    }
+    try {
+      await Promise.all([
+        ...planIds.map((id) => api.updateStepStatus(id, 'done')),
+        ...guideIds.map((id) => api.updateGuideItemStatus(id, 'done')),
+      ]);
+      notify(`已将当前文件 ${planIds.length + guideIds.length} 个疑问步骤标为已读`);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  }, [activeFile, plans, fileGuides, notify]);
+
+  const stepActiveRoute = useCallback(
+    (delta: 1 | -1) => {
+      if (!activeProject) return;
+      const plan = activeRouteKey.startsWith('plan:')
+        ? plans.find((p) => p.id === activeRouteKey.slice(5))
+        : !activeRouteKey && plans[0]
+        ? plans[0]
+        : null;
+      if (plan && plan.steps.length > 0) {
+        const curIdx = plan.steps.findIndex((s) => s.id === activeStepId);
+        const nextIdx =
+          curIdx < 0
+            ? delta > 0
+              ? 0
+              : plan.steps.length - 1
+            : (curIdx + delta + plan.steps.length) % plan.steps.length;
+        void handleSelectStep(plan.steps[nextIdx]);
+        return;
+      }
+
+      const guide = activeRouteKey.startsWith('guide:')
+        ? fileGuides.find((g) => g.id === activeRouteKey.slice(6))
+        : !activeRouteKey && fileGuides[0]
+        ? fileGuides[0]
+        : null;
+      if (guide && guide.items.length > 0) {
+        const curIdx = guide.items.findIndex((it) => it.filePath === activeFile);
+        const nextIdx =
+          curIdx < 0
+            ? delta > 0
+              ? 0
+              : guide.items.length - 1
+            : (curIdx + delta + guide.items.length) % guide.items.length;
+        const item = guide.items[nextIdx];
+        void loadFile(activeProject.id, item.filePath, item.symbols[0]?.line, 1, true, 'guide');
+      }
+    },
+    [activeProject, activeRouteKey, plans, fileGuides, activeStepId, activeFile, loadFile]
+  );
+
   const handleCloseTab = (fp: string) => {
     setOpenFiles((prev) => {
       const idx = prev.indexOf(fp);
@@ -1059,13 +1171,19 @@ export function App() {
       } else if (e.altKey && e.key === 'ArrowRight') {
         e.preventDefault();
         void handleGoForward();
+      } else if (e.altKey && !mod && e.code === 'BracketLeft') {
+        e.preventDefault();
+        stepActiveRoute(-1);
+      } else if (e.altKey && !mod && e.code === 'BracketRight') {
+        e.preventDefault();
+        stepActiveRoute(1);
       } else if (e.key === 'Escape' && showRepoPopover) {
         setShowRepoPopover(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleGoBack, handleGoForward, showRepoPopover, activeProject]);
+  }, [handleGoBack, handleGoForward, stepActiveRoute, showRepoPopover, activeProject]);
 
   // Drag resize sidebars smoothly
   useEffect(() => {
@@ -1102,6 +1220,22 @@ export function App() {
     () => buildFileBadges({ plans, fileGuides, annotations, trail }),
     [plans, fileGuides, annotations, trail]
   );
+
+  const activeFileQuestionCount = useMemo(() => {
+    if (!activeFile) return 0;
+    let count = 0;
+    for (const p of plans) {
+      for (const s of p.steps) {
+        if (s.filePath === activeFile && s.status === 'question') count += 1;
+      }
+    }
+    for (const g of fileGuides) {
+      for (const it of g.items) {
+        if (it.filePath === activeFile && it.status === 'question') count += 1;
+      }
+    }
+    return count;
+  }, [activeFile, plans, fileGuides]);
 
   return (
     <div className="app-shell">
@@ -1273,15 +1407,7 @@ export function App() {
                     onClick={() => setLeftTab('guide')}
                   >
                     <Compass size={13} />
-                    路线
-                  </button>
-                  <button
-                    type="button"
-                    className={`tab-btn ${leftTab === 'plan' ? 'active' : ''}`}
-                    onClick={() => setLeftTab('plan')}
-                  >
-                    <ListOrdered size={13} />
-                    序列{plans.length > 0 ? ` (${plans.length})` : ''}
+                    路线{plans.length + fileGuides.length > 0 ? ` (${plans.length + fileGuides.length})` : ''}
                   </button>
                   <button
                     type="button"
@@ -1311,34 +1437,33 @@ export function App() {
                     />
                   )}
                   {leftTab === 'guide' && (
-                    <FileGuidePanel
+                    <CurriculumPanel
                       activeFile={activeFile}
+                      plans={plans}
                       guides={fileGuides}
+                      activeRouteKey={activeRouteKey}
+                      onActiveRouteKeyChange={setActiveRouteKey}
+                      activeStepId={activeStepId}
                       suggestedEntries={suggestedEntries}
-                      computing={computingGuide}
+                      generatingPlan={generatingPlan}
+                      planStatus={planStatus}
+                      planStreamText={planStreamText}
+                      onCancelPlan={() => planAbortRef.current?.abort()}
+                      computingGuide={computingGuide}
                       computingTopic={computingTopicGuide}
                       topicStatus={topicGuideStatus}
-                      enriching={enrichingGuide}
+                      enrichingGuide={enrichingGuide}
+                      onGeneratePlan={(t) => void handleGeneratePlan(t)}
                       onComputeGuide={(o) => void handleComputeGuide(o)}
                       onComputeTopicGuide={(o) => void handleComputeTopicGuide(o)}
                       onEnrichGuide={(id) => void handleEnrichGuide(id)}
                       onCreateDiagram={(guideId) => void handleCreateDepGraph({ guideId })}
-                      onSelectItem={(it, ln) => void handleSelectGuideItem(it, ln)}
-                      onToggleStatus={(id, st) => void handleToggleGuideStatus(id, st)}
-                    />
-                  )}
-                  {leftTab === 'plan' && (
-                    <ReadingPlanPanel
-                      plans={plans}
-                      activeStepId={activeStepId}
-                      generating={generatingPlan}
-                      status={planStatus}
-                      streamText={planStreamText}
-                      onCancel={() => planAbortRef.current?.abort()}
-                      onGeneratePlan={(t) => void handleGeneratePlan(t)}
-                      onSelectStep={(s) => void handleSelectStep(s)}
-                      onToggleStepStatus={(id, st) => void handleToggleStepStatus(id, st)}
                       onExportPlan={(p) => void handleExportPlan(p)}
+                      onSelectPlanStep={(s) => void handleSelectStep(s)}
+                      onTogglePlanStepStatus={(id, st) => void handleToggleStepStatus(id, st)}
+                      onSelectGuideItem={(it, ln) => void handleSelectGuideItem(it, ln)}
+                      onToggleGuideItemStatus={(id, st) => void handleToggleGuideStatus(id, st)}
+                      onAskAboutQuestion={handleAskAboutQuestion}
                     />
                   )}
                   {leftTab === 'search' && (
@@ -1375,6 +1500,39 @@ export function App() {
                 onFastModelChange={handleFastModelChange}
                 customModels={customModels}
                 onAddCustomModel={handleAddCustomModel}
+                showOverview={showOverview}
+                onOpenOverview={() => setShowOverview(true)}
+                overviewSlot={
+                  <ProjectOverview
+                    project={activeProject}
+                    gitInfo={gitInfo}
+                    commitChanged={commitChanged}
+                    plans={plans}
+                    fileGuides={fileGuides}
+                    annotations={annotations}
+                    qaMessages={qaMessages}
+                    diagrams={diagrams}
+                    trail={trail}
+                    onOpenQuickSearch={() => setQuickOpenVisible(true)}
+                    onOpenFileLine={(fp, ln) => void loadFile(activeProject.id, fp, ln ?? 1, 1, true, 'search')}
+                    onActivateRoute={(routeKey, fp, ln) => {
+                      setActiveRouteKey(routeKey);
+                      setLeftOpen(true);
+                      setLeftTab('guide');
+                      if (fp) void loadFile(activeProject.id, fp, ln ?? 1, 1, true, routeKey.startsWith('plan:') ? 'plan' : 'guide');
+                    }}
+                    onOpenDiagrams={() => {
+                      setRightOpen(true);
+                      setRightTab('diagrams');
+                    }}
+                    onPinCommit={() => void handlePinCommit()}
+                    onAskAboutQuestion={handleAskAboutQuestion}
+                    onMarkQuestionDone={(kind, id) => {
+                      if (kind === 'plan') void handleToggleStepStatus(id, 'done');
+                      else void handleToggleGuideStatus(id, 'done');
+                    }}
+                  />
+                }
                 onSelectTab={(fp) => void loadFile(activeProject.id, fp, undefined, undefined, false)}
                 onCloseTab={handleCloseTab}
                 onGoBack={() => void handleGoBack()}
@@ -1469,6 +1627,9 @@ export function App() {
                   streamingText={streamingText}
                   streamingStatus={streamingStatus}
                   asking={asking}
+                  draftPrompt={draftPrompt}
+                  activeFileQuestionCount={activeFileQuestionCount}
+                  onResolveActiveFileQuestions={() => void handleResolveActiveFileQuestions()}
                   onAsk={(q) => void handleAsk(q)}
                   onCancelAsk={() => askAbortRef.current?.abort()}
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
