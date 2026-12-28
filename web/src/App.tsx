@@ -44,6 +44,12 @@ import type {
   TrailSource,
 } from './types';
 
+interface ToastNotice {
+  text: string;
+  action?: { label: string; onClick: () => void };
+  durationMs?: number;
+}
+
 const DEFAULT_REPO_HINT = '';
 
 export function App() {
@@ -102,13 +108,26 @@ export function App() {
   const [model, setModel] = useState('gemini-4-hydrogen-medium');
   const [liveConnected, setLiveConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<ToastNotice | null>(null);
+
+  const notify = useCallback(
+    (text: string, action?: { label: string; onClick: () => void }, durationMs = 3500) => {
+      setNoticeBanner({ text, action, durationMs });
+    },
+    []
+  );
 
   const [computingGuide, setComputingGuide] = useState(false);
   const [computingTopicGuide, setComputingTopicGuide] = useState(false);
   const [topicGuideStatus, setTopicGuideStatus] = useState<string | null>(null);
   const [enrichingGuide, setEnrichingGuide] = useState(false);
   const [generatingPlan, setGeneratingPlan] = useState(false);
+  const [planStreamText, setPlanStreamText] = useState('');
+  const [planStatus, setPlanStatus] = useState<string | null>(null);
+  const planAbortRef = useRef<AbortController | null>(null);
+  const plansRef = useRef<ReadingPlan[]>([]);
+  plansRef.current = plans;
+  const planSavedDuringGenRef = useRef(false);
   const [annotating, setAnnotating] = useState(false);
   const [asking, setAsking] = useState(false);
   const [streamingText, setStreamingText] = useState('');
@@ -272,11 +291,13 @@ export function App() {
           return;
         }
         if (ev.type === 'plan_saved') {
+          planSavedDuringGenRef.current = true;
           setPlans((prev) => {
             const rest = prev.filter((p) => p.id !== ev.plan.id);
             return [ev.plan, ...rest];
           });
           setLeftTab('plan');
+          notify(`已生成阅读序列：${ev.plan.title}`);
         } else if (ev.type === 'step_updated') {
           setPlans((prev) =>
             prev.map((p) =>
@@ -337,7 +358,7 @@ export function App() {
       es.close();
       setLiveConnected(false);
     };
-  }, [activeProject]);
+  }, [activeProject, notify]);
 
   // Debounced sync of Monaco selection to backend context (for MCP get_reader_context)
   const handleSelectionChange = useCallback(
@@ -401,10 +422,19 @@ export function App() {
 
   const handleGeneratePlan = async (topicPrompt: string) => {
     if (!activeProject) return;
+    planAbortRef.current?.abort();
+    const ac = new AbortController();
+    planAbortRef.current = ac;
+
+    const prevTopId = plansRef.current[0]?.id ?? null;
+    const prevLen = plansRef.current.length;
+    planSavedDuringGenRef.current = false;
+    let hadError = false;
+
     setGeneratingPlan(true);
     setErrorBanner(null);
-    setStreamingText('');
-    setStreamingStatus('agy 正在探索仓库并生成阅读序列...');
+    setPlanStreamText('');
+    setPlanStatus('agy 正在探索仓库并生成阅读序列...');
     try {
       await api.askStream(
         activeProject.id,
@@ -415,19 +445,36 @@ export function App() {
         },
         (ev) => {
           if (ev.type === 'step') {
-            setStreamingStatus(`执行阶段：${ev.stepType ?? 'tool'} (${ev.state ?? ''})`);
+            setPlanStatus(`执行阶段：${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`);
           } else if (ev.type === 'delta' && ev.text) {
-            setStreamingText((prev) => prev + ev.text);
+            setPlanStreamText((prev) => prev + ev.text);
           } else if (ev.type === 'error' && ev.message) {
+            hadError = true;
             setErrorBanner(ev.message);
           }
-        }
+        },
+        ac.signal
       );
+
+      if (!ac.signal.aborted && !hadError) {
+        await new Promise((r) => window.setTimeout(r, 150));
+        const saved =
+          planSavedDuringGenRef.current ||
+          plansRef.current.length > prevLen ||
+          (plansRef.current[0]?.id ?? null) !== prevTopId;
+        if (!saved) {
+          setErrorBanner('agy 未保存阅读序列，请重试或换用更强模型');
+        }
+      }
     } catch (err) {
-      setErrorBanner((err as Error).message);
+      if ((err as Error).name !== 'AbortError') {
+        setErrorBanner((err as Error).message);
+      }
     } finally {
       setGeneratingPlan(false);
-      setStreamingStatus(null);
+      setPlanStatus(null);
+      setPlanStreamText('');
+      planAbortRef.current = null;
     }
   };
 
@@ -659,7 +706,7 @@ export function App() {
     async (loc: LspLocation, fromFile: string, fromLine: number) => {
       if (!activeProject) return;
       if (loc.isExternal) {
-        setNoticeBanner(`外部库位置: ${loc.filePath}:${loc.startLine}`);
+        notify(`外部库位置: ${loc.filePath}:${loc.startLine}`);
         return;
       }
       setNavState((prev) => {
@@ -684,7 +731,7 @@ export function App() {
         await loadFile(activeProject.id, loc.filePath, loc.startLine, loc.startColumn, false);
       }
     },
-    [activeProject, activeFile, loadFile, triggerFocus]
+    [activeProject, activeFile, loadFile, triggerFocus, notify]
   );
 
   const handleGoBack = useCallback(async () => {
@@ -818,7 +865,7 @@ export function App() {
       setCommitChanged(res.commitChanged);
       const { exact, relocated, stale } = res.reanchorSummary;
       setErrorBanner(null);
-      setNoticeBanner(
+      notify(
         `已校准至 ${res.gitInfo.commit ?? 'HEAD'}：精确 ${exact} / 自动重定位 ${relocated} / 需核对 ${stale}`
       );
     } catch (err) {
@@ -862,10 +909,10 @@ export function App() {
     });
   };
 
-  // Auto-dismiss success/info toast after 3.5s
+  // Auto-dismiss success/info toast
   useEffect(() => {
     if (!noticeBanner) return;
-    const t = window.setTimeout(() => setNoticeBanner(null), 3500);
+    const t = window.setTimeout(() => setNoticeBanner(null), noticeBanner.durationMs ?? 3500);
     return () => window.clearTimeout(t);
   }, [noticeBanner]);
 
@@ -1137,6 +1184,9 @@ export function App() {
                       plans={plans}
                       activeStepId={activeStepId}
                       generating={generatingPlan}
+                      status={planStatus}
+                      streamText={planStreamText}
+                      onCancel={() => planAbortRef.current?.abort()}
                       onGeneratePlan={(t) => void handleGeneratePlan(t)}
                       onSelectStep={(s) => void handleSelectStep(s)}
                       onToggleStepStatus={(id, st) => void handleToggleStepStatus(id, st)}
@@ -1188,7 +1238,7 @@ export function App() {
                 onFindReferences={(fp, ln, col, sym) =>
                   void handleFindReferences(fp, ln, col, sym)
                 }
-                onNotify={(msg) => setNoticeBanner(msg)}
+                onNotify={(msg) => notify(msg)}
                 onSelectionChange={handleSelectionChange}
                 onAnnotateSelection={(sel) => void handleAnnotateSelection(sel)}
                 onAskSelection={(sel) => {
@@ -1303,10 +1353,26 @@ export function App() {
         <div className="toast-stack">
           {noticeBanner && (
             <div className="toast toast-success">
-              <span>{noticeBanner}</span>
-              <button type="button" className="btn-ghost" onClick={() => setNoticeBanner(null)}>
-                <X size={13} />
-              </button>
+              <span>{noticeBanner.text}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                {noticeBanner.action && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: 11.5 }}
+                    onClick={() => {
+                      const act = noticeBanner.action;
+                      setNoticeBanner(null);
+                      act?.onClick();
+                    }}
+                  >
+                    {noticeBanner.action.label}
+                  </button>
+                )}
+                <button type="button" className="btn-ghost" onClick={() => setNoticeBanner(null)}>
+                  <X size={13} />
+                </button>
+              </div>
             </div>
           )}
           {errorBanner && (

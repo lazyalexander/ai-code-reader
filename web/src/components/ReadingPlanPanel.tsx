@@ -1,19 +1,25 @@
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   Download,
   HelpCircle,
   Loader2,
   PlayCircle,
   Sparkles,
+  Square,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PlanStep, ReadingPlan, StepStatus } from '../types';
 
 interface ReadingPlanPanelProps {
   plans: ReadingPlan[];
   activeStepId: string | null;
   generating: boolean;
+  status?: string | null;
+  streamText?: string;
+  onCancel?: () => void;
   onGeneratePlan: (topicPrompt: string) => void;
   onSelectStep: (step: PlanStep) => void;
   onToggleStepStatus: (stepId: string, nextStatus: StepStatus) => void;
@@ -44,6 +50,9 @@ export function ReadingPlanPanel({
   plans,
   activeStepId,
   generating,
+  status,
+  streamText,
+  onCancel,
   onGeneratePlan,
   onSelectStep,
   onToggleStepStatus,
@@ -51,6 +60,24 @@ export function ReadingPlanPanel({
 }: ReadingPlanPanelProps) {
   const [topic, setTopic] = useState('');
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
+  const [showOutput, setShowOutput] = useState(true);
+  const outputRef = useRef<HTMLPreElement | null>(null);
+  const prevTopPlanIdRef = useRef<string | null>(plans[0]?.id ?? null);
+
+  useEffect(() => {
+    const nextTopId = plans[0]?.id ?? null;
+    if (nextTopId && nextTopId !== prevTopPlanIdRef.current) {
+      setTopic('');
+      setSelectedPlanId(nextTopId);
+    }
+    prevTopPlanIdRef.current = nextTopId;
+  }, [plans]);
+
+  useEffect(() => {
+    if (showOutput && outputRef.current) {
+      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    }
+  }, [streamText, showOutput]);
 
   const activePlan =
     plans.find((p) => p.id === selectedPlanId) ?? plans[0] ?? null;
@@ -81,6 +108,84 @@ export function ReadingPlanPanel({
           {generating ? 'agy 正在扫描生成序列...' : '生成阅读序列 (agy + MCP)'}
         </button>
       </form>
+
+      {generating && (
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            background: 'rgba(96, 165, 250, 0.08)',
+            border: '1px solid rgba(96, 165, 250, 0.35)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12,
+                color: 'var(--accent)',
+                minWidth: 0,
+              }}
+            >
+              <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {status || 'agy 正在扫描生成序列...'}
+              </span>
+            </span>
+            {onCancel && (
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: 11, padding: '2px 7px', flexShrink: 0 }}
+                onClick={onCancel}
+              >
+                <Square size={11} />
+                停止
+              </button>
+            )}
+          </div>
+          {streamText && (
+            <div>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 11, padding: '1px 4px', gap: 3 }}
+                onClick={() => setShowOutput((v) => !v)}
+              >
+                {showOutput ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                agy 输出
+              </button>
+              {showOutput && (
+                <pre
+                  ref={outputRef}
+                  style={{
+                    margin: '4px 0 0',
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'rgba(9, 12, 18, 0.85)',
+                    border: '1px solid var(--border)',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 11,
+                    lineHeight: '1.45',
+                    color: 'var(--text-secondary)',
+                    maxHeight: 116,
+                    overflowY: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {streamText}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {plans.length > 0 && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
