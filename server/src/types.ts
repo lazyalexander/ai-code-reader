@@ -86,6 +86,49 @@ export interface Annotation {
   contentMd: string;
   sourceType: AnnotationSource;
   anchorStatus?: 'exact' | 'relocated' | 'stale';
+  layerId?: string;
+  layerName?: string;
+  layerCommit?: string | null;
+  readonly?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OverlayAnnotationEntry {
+  id: string;
+  filePath: string;
+  symbolName: string | null;
+  startLine: number;
+  endLine: number;
+  codeSnippet: string;
+  codeHash: string;
+  title: string;
+  contentMd: string;
+  sourceType: AnnotationSource;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnotationOverlayFile {
+  version: 1;
+  name: string;
+  projectName: string;
+  baseCommit: string | null;
+  baseBranch: string | null;
+  exportedAt: string;
+  annotations: OverlayAnnotationEntry[];
+}
+
+export interface OverlayLayer {
+  id: string;
+  projectId: string;
+  name: string;
+  baseCommit: string | null;
+  baseBranch: string | null;
+  sourcePath: string | null;
+  enabled: boolean;
+  annotationCount: number;
+  annotations: OverlayAnnotationEntry[];
   createdAt: string;
   updatedAt: string;
 }
@@ -178,4 +221,5 @@ export type ServerEvent =
   | { type: 'guide_saved'; projectId: string; guide: FileGuide }
   | { type: 'guide_item_updated'; projectId: string; item: FileGuideItem }
   | { type: 'diagram_saved'; projectId: string; diagram: Diagram }
-  | { type: 'diagram_deleted'; projectId: string; diagramId: string };
+  | { type: 'diagram_deleted'; projectId: string; diagramId: string }
+  | { type: 'overlays_changed'; projectId: string; overlays: OverlayLayer[] };

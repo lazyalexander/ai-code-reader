@@ -1,6 +1,7 @@
 import type {
   AgyStreamEvent,
   Annotation,
+  AnnotationOverlayFile,
   Diagram,
   DiagramKind,
   FileGuide,
@@ -9,6 +10,7 @@ import type {
   GuideMode,
   LspLocation,
   LspSymbolNode,
+  OverlayLayer,
   PlanStep,
   Project,
   ProjectBundle,
@@ -111,12 +113,14 @@ export const api = {
 
   getFile(
     projectId: string,
-    filePath: string
+    filePath: string,
+    commit?: string | null
   ): Promise<{
-    file: { path: string; totalLines: number; startLine: number; endLine: number; content: string };
+    file: { path: string; totalLines: number; startLine: number; endLine: number; content: string; commit?: string };
     annotations: Annotation[];
   }> {
     const params = new URLSearchParams({ path: filePath });
+    if (commit) params.set('commit', commit);
     return requestJson(`/api/projects/${projectId}/file?${params.toString()}`);
   },
 
@@ -180,6 +184,43 @@ export const api = {
 
   deleteAnnotation(id: string): Promise<{ deleted: boolean }> {
     return requestJson(`/api/annotations/${id}`, { method: 'DELETE' });
+  },
+
+  exportOverlay(
+    projectId: string,
+    name?: string
+  ): Promise<{ overlay: AnnotationOverlayFile; sidecarPath: string }> {
+    return requestJson(`/api/projects/${projectId}/overlays/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  importOverlay(
+    projectId: string,
+    payload: { overlay?: unknown; filePath?: string; name?: string }
+  ): Promise<{ layer: OverlayLayer; overlays: OverlayLayer[] }> {
+    return requestJson(`/api/projects/${projectId}/overlays/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateOverlay(
+    layerId: string,
+    patch: { enabled?: boolean; name?: string }
+  ): Promise<{ layer: OverlayLayer; overlays: OverlayLayer[] }> {
+    return requestJson(`/api/overlays/${layerId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteOverlay(layerId: string): Promise<{ deleted: boolean; overlays: OverlayLayer[] }> {
+    return requestJson(`/api/overlays/${layerId}`, { method: 'DELETE' });
   },
 
   async exportPlanMarkdown(planId: string): Promise<string> {

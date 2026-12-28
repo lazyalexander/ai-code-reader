@@ -11,6 +11,7 @@ import {
   FileCode2,
   FoldVertical,
   GitFork,
+  GitCommitHorizontal,
   LayoutDashboard,
   MessageSquarePlus,
   PencilLine,
@@ -102,6 +103,8 @@ interface CodeViewerProps {
   showOverview?: boolean;
   overviewSlot?: ReactNode;
   onOpenOverview?: () => void;
+  viewCommit?: string | null;
+  onClearViewCommit?: () => void;
   onSelectTab: (filePath: string) => void;
   onCloseTab: (filePath: string) => void;
   onGoBack: () => void;
@@ -193,6 +196,8 @@ export function CodeViewer({
   showOverview = false,
   overviewSlot,
   onOpenOverview,
+  viewCommit,
+  onClearViewCommit,
   onSelectTab,
   onCloseTab,
   onGoBack,
@@ -693,7 +698,10 @@ export function CodeViewer({
 
         const card = document.createElement('div');
         card.className = 'codereader-note-card';
-        if (ann.sourceType === 'user_note') {
+        if (ann.readonly || ann.layerId) {
+          card.style.borderLeftColor = '#a78bfa';
+          card.style.borderColor = 'rgba(167, 139, 250, 0.34)';
+        } else if (ann.sourceType === 'user_note') {
           card.style.borderLeftColor = '#34d399';
           card.style.borderColor = 'rgba(52, 211, 153, 0.32)';
         }
@@ -711,12 +719,20 @@ export function CodeViewer({
         left.style.minWidth = '0';
 
         const badge = document.createElement('span');
-        badge.textContent =
-          ann.sourceType === 'from_qa' ? 'Q&A' : ann.sourceType === 'user_note' ? '笔记' : 'AI';
+        badge.textContent = ann.layerId
+          ? `层: ${ann.layerName ?? 'Overlay'}`
+          : ann.sourceType === 'from_qa'
+          ? 'Q&A'
+          : ann.sourceType === 'user_note'
+          ? '笔记'
+          : 'AI';
         badge.style.fontSize = '10px';
         badge.style.padding = '1px 5px';
         badge.style.borderRadius = '4px';
-        if (ann.sourceType === 'user_note') {
+        if (ann.layerId) {
+          badge.style.background = 'rgba(167, 139, 250, 0.2)';
+          badge.style.color = '#ddd6fe';
+        } else if (ann.sourceType === 'user_note') {
           badge.style.background = 'rgba(52, 211, 153, 0.2)';
           badge.style.color = '#6ee7b7';
         } else {
@@ -810,8 +826,10 @@ export function CodeViewer({
           });
 
           actions.appendChild(toggleBtn);
-          actions.appendChild(editBtn);
-          actions.appendChild(delBtn);
+          if (!ann.readonly) {
+            actions.appendChild(editBtn);
+            actions.appendChild(delBtn);
+          }
         }
         header.appendChild(left);
         header.appendChild(actions);
@@ -1235,6 +1253,25 @@ export function CodeViewer({
           </button>
         </div>
       </div>
+
+      {viewCommit && !showingOverview && (
+        <div className="commit-view-banner">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <GitCommitHorizontal size={13} />
+            正在只读查看 Git 基线版本 <code>@{viewCommit}</code>（未修改本地工作区）
+          </span>
+          {onClearViewCommit && (
+            <button
+              type="button"
+              className="btn"
+              style={{ fontSize: 11, padding: '2px 8px' }}
+              onClick={onClearViewCommit}
+            >
+              切回当前工作区
+            </button>
+          )}
+        </div>
+      )}
 
       {showTrail && (
         <TrailPopover

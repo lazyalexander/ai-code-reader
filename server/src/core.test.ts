@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { hashSnippet, ReaderDatabase } from './db.js';
-import { listAllFiles, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import { listAllFiles, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import type { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
@@ -228,6 +229,76 @@ describe('symbolResolver', () => {
       assert.equal(res.locations.length, 1);
       assert.equal(res.locations[0].filePath, 'pkg/core_client.py');
       assert.equal(res.locations[0].startLine, 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('readFileAtCommit & overlayLayers', () => {
+  it('reads historical file content at pinned git commit without touching working tree', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-git-'));
+    try {
+      execFileSync('git', ['init'], { cwd: tmpDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir });
+
+      const f = path.join(tmpDir, 'demo.py');
+      fs.writeFileSync(f, 'def v1():\n    return 1\n', 'utf8');
+      execFileSync('git', ['add', 'demo.py'], { cwd: tmpDir });
+      execFileSync('git', ['commit', '-m', 'v1'], { cwd: tmpDir });
+      const c1 = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim();
+
+      fs.writeFileSync(f, '# shifted\ndef v2():\n    return 2\n', 'utf8');
+      execFileSync('git', ['add', 'demo.py'], { cwd: tmpDir });
+      execFileSync('git', ['commit', '-m', 'v2'], { cwd: tmpDir });
+
+      const hist = readFileAtCommit(tmpDir, c1, 'demo.py');
+      assert.equal(hist.commit, c1);
+      assert.match(hist.content, /def v1\(\):/);
+      assert.doesNotMatch(hist.content, /def v2\(\):/);
+      assert.throws(() => readFileAtCommit(tmpDir, 'HEAD;rm', 'demo.py'), /Invalid git commit/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists, toggles, and deletes read-only overlay layers', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-ov-'));
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const project = db.upsertProject(tmpDir, 'demo');
+      const layer = db.upsertOverlayLayer({
+        projectId: project.id,
+        name: 'Team Guide',
+        baseCommit: 'abc1234',
+        baseBranch: 'main',
+        annotations: [
+          {
+            id: 'a1',
+            filePath: 'demo.py',
+            symbolName: null,
+            startLine: 1,
+            endLine: 2,
+            codeSnippet: 'def v1():\n    return 1',
+            codeHash: hashSnippet('def v1():\n    return 1'),
+            title: 'Entry',
+            contentMd: 'Read this first',
+            sourceType: 'user_note',
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      });
+      assert.equal(layer.enabled, true);
+      assert.equal(layer.annotationCount, 1);
+
+      const toggled = db.updateOverlayLayer(layer.id, { enabled: false });
+      assert.equal(toggled?.enabled, false);
+
+      const del = db.deleteOverlayLayer(layer.id);
+      assert.equal(del.deleted, true);
+      assert.equal(db.listOverlayLayers(project.id).length, 0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

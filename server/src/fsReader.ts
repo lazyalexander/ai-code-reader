@@ -172,6 +172,44 @@ export function readFileSlice(
   };
 }
 
+export function readFileAtCommit(
+  rootPath: string,
+  commit: string,
+  relPath: string
+): { path: string; totalLines: number; startLine: number; endLine: number; content: string; commit: string } {
+  const cleanCommit = commit.trim();
+  if (!/^[0-9a-fA-F]{4,40}$/.test(cleanCommit)) {
+    throw new Error(`Invalid git commit ref: ${commit}`);
+  }
+  const normalized = normalizeRelPath(rootPath, relPath);
+  resolveSafePath(rootPath, normalized);
+
+  const res = spawnSync(
+    'git',
+    ['-C', path.resolve(rootPath), 'show', `${cleanCommit}:${normalized}`],
+    { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 + 65536 }
+  );
+  if (res.error) {
+    throw new Error(`git show failed: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(res.stderr?.trim() || `File ${normalized} not found at commit ${cleanCommit}`);
+  }
+  const raw = res.stdout;
+  if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) {
+    throw new Error(`File too large (>2MB) at ${cleanCommit}: ${normalized}`);
+  }
+  const lines = raw.split(/\r?\n/);
+  return {
+    path: normalized,
+    totalLines: lines.length,
+    startLine: 1,
+    endLine: lines.length,
+    content: raw,
+    commit: cleanCommit,
+  };
+}
+
 export interface SearchMatch {
   filePath: string;
   line: number;

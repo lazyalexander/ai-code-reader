@@ -1,4 +1,4 @@
-import { BookmarkPlus, CheckCircle2, HelpCircle, Loader2, Pencil, Send, Square, Trash2 } from 'lucide-react';
+import { BookmarkPlus, CheckCircle2, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
@@ -9,7 +9,7 @@ import {
   STABLE_MD_COMPONENTS,
   type SymbolAnchor,
 } from '../markdownLinks';
-import type { Annotation, QaMessage } from '../types';
+import type { Annotation, OverlayLayer, QaMessage } from '../types';
 import type { CodeSelection } from './CodeViewer';
 import { ModelSelect } from './ModelSelect';
 
@@ -29,6 +29,13 @@ interface QaDrawerProps {
   onAddCustomModel: (model: string) => void;
   qaMessages: QaMessage[];
   fileAnnotations: Annotation[];
+  overlays: OverlayLayer[];
+  viewCommit: string | null;
+  onExportOverlay: () => void;
+  onImportOverlayFile: (file: File) => void;
+  onToggleOverlay: (layerId: string, enabled: boolean) => void;
+  onDeleteOverlay: (layerId: string) => void;
+  onViewAtCommit: (commit: string | null) => void;
   streamingText: string;
   streamingStatus: string | null;
   asking: boolean;
@@ -59,6 +66,13 @@ export function QaDrawer({
   onAddCustomModel,
   qaMessages,
   fileAnnotations,
+  overlays,
+  viewCommit,
+  onExportOverlay,
+  onImportOverlayFile,
+  onToggleOverlay,
+  onDeleteOverlay,
+  onViewAtCommit,
   streamingText,
   streamingStatus,
   asking,
@@ -82,6 +96,7 @@ export function QaDrawer({
   const [editBody, setEditBody] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
   const qaScrollRef = useRef<HTMLDivElement | null>(null);
   const onJumpToFileLineRef = useRef(onJumpToFileLine);
   onJumpToFileLineRef.current = onJumpToFileLine;
@@ -433,6 +448,97 @@ export function QaDrawer({
         </>
       ) : (
         <div className="pane-body">
+          <div className="overlay-box">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, fontWeight: 600 }}>
+                <Layers size={13} color="#a78bfa" />
+                只读伴读叠加层 ({overlays.filter((o) => o.enabled).length}/{overlays.length})
+              </span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 11, padding: '2px 7px' }}
+                  title="把当前笔记导出为绑定 Git commit 的 .overlay.json 伴读包"
+                  onClick={onExportOverlay}
+                >
+                  <Download size={11} />
+                  导出包
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 11, padding: '2px 7px' }}
+                  title="导入 .overlay.json 只读伴读层，叠在当前源码上"
+                  onClick={() => overlayFileInputRef.current?.click()}
+                >
+                  <Upload size={11} />
+                  导入层
+                </button>
+                <input
+                  ref={overlayFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) onImportOverlayFile(file);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+            </div>
+
+            {overlays.length === 0 ? (
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                可将笔记导出为绑定 Git 版本的 <code>.overlay.json</code>，或导入他人的伴读包叠在当前代码上查看。
+              </div>
+            ) : (
+              overlays.map((layer) => {
+                const viewingThisCommit = !!layer.baseCommit && viewCommit === layer.baseCommit;
+                return (
+                  <div key={layer.id} className="overlay-layer-row">
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, cursor: 'pointer', flex: 1 }}>
+                      <input
+                        type="checkbox"
+                        checked={layer.enabled}
+                        onChange={(e) => onToggleOverlay(layer.id, e.target.checked)}
+                      />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+                        {layer.name}
+                      </span>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                        ({layer.annotationCount})
+                      </span>
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                      {layer.baseCommit && (
+                        <button
+                          type="button"
+                          className={`btn ${viewingThisCommit ? 'btn-icon-active' : ''}`}
+                          style={{ fontSize: 10.5, padding: '1px 6px', fontFamily: 'var(--font-mono)' }}
+                          title={viewingThisCommit ? '点击切回当前工作区' : `以只读 Git 版本 @${layer.baseCommit} 查看当前文件`}
+                          onClick={() => onViewAtCommit(viewingThisCommit ? null : layer.baseCommit)}
+                        >
+                          <GitCommitHorizontal size={11} />
+                          @{layer.baseCommit}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="移除此叠加层"
+                        onClick={() => onDeleteOverlay(layer.id)}
+                      >
+                        <Trash2 size={12} color="var(--red)" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
           {fileAnnotations.length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>
               当前文件暂无虚拟注释。框选代码 → 写笔记，或生成行内注释即可添加。
@@ -440,12 +546,19 @@ export function QaDrawer({
           ) : (
             fileAnnotations.map((ann) => {
               const isEditing = editingId === ann.id;
-              const badgeLabel =
-                ann.sourceType === 'from_qa' ? 'Q&A' : ann.sourceType === 'user_note' ? '笔记' : 'AI';
-              const badgeStyle =
-                ann.sourceType === 'user_note'
-                  ? { background: 'rgba(52, 211, 153, 0.2)', color: '#6ee7b7' }
-                  : { background: 'rgba(88, 166, 255, 0.2)', color: '#79c0ff' };
+              const isOverlay = !!ann.readonly || !!ann.layerId;
+              const badgeLabel = isOverlay
+                ? `层: ${ann.layerName ?? 'Overlay'}`
+                : ann.sourceType === 'from_qa'
+                ? 'Q&A'
+                : ann.sourceType === 'user_note'
+                ? '笔记'
+                : 'AI';
+              const badgeStyle = isOverlay
+                ? { background: 'rgba(167, 139, 250, 0.2)', color: '#ddd6fe' }
+                : ann.sourceType === 'user_note'
+                ? { background: 'rgba(52, 211, 153, 0.2)', color: '#6ee7b7' }
+                : { background: 'rgba(88, 166, 255, 0.2)', color: '#79c0ff' };
 
               return (
                 <div
@@ -492,7 +605,7 @@ export function QaDrawer({
                       <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)' }}>
                         L{ann.startLine}-{ann.endLine}
                       </span>
-                      {!isEditing && (
+                      {!isEditing && !isOverlay && (
                         <button
                           type="button"
                           className="btn-ghost"
@@ -505,17 +618,19 @@ export function QaDrawer({
                           <Pencil size={13} color="var(--text-secondary)" />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        title="删除注释"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteAnnotation(ann.id);
-                        }}
-                      >
-                        <Trash2 size={13} color="var(--red)" />
-                      </button>
+                      {!isOverlay && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="删除注释"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteAnnotation(ann.id);
+                          }}
+                        >
+                          <Trash2 size={13} color="var(--red)" />
+                        </button>
+                      )}
                     </div>
                   </div>
                   {isEditing ? (

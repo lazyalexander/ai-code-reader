@@ -45,6 +45,7 @@ import type {
   GuideMode,
   LspLocation,
   LspSymbolNode,
+  OverlayLayer,
   PlanStep,
   Project,
   QaMessage,
@@ -119,6 +120,10 @@ export function App() {
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const annotationsRef = useRef<Annotation[]>([]);
   annotationsRef.current = annotations;
+  const [overlays, setOverlays] = useState<OverlayLayer[]>([]);
+  const [viewCommit, setViewCommit] = useState<string | null>(null);
+  const viewCommitRef = useRef<string | null>(null);
+  viewCommitRef.current = viewCommit;
   const [qaMessages, setQaMessages] = useState<QaMessage[]>([]);
   const [selection, setSelection] = useState<CodeSelection | null>(null);
 
@@ -210,10 +215,12 @@ export function App() {
       line?: number,
       column?: number,
       recordHistory = true,
-      trailSource: TrailSource = 'file_tree'
+      trailSource: TrailSource = 'file_tree',
+      commitOverride?: string | null
     ) => {
       try {
-        const res = await api.getFile(projectId, filePath);
+        const targetCommit = commitOverride !== undefined ? commitOverride : viewCommitRef.current;
+        const res = await api.getFile(projectId, filePath, targetCommit);
         setShowOverview(false);
         setActiveFile(filePath);
         setOpenFiles((prev) =>
@@ -296,6 +303,8 @@ export function App() {
       setCommitChanged(!!bundle.commitChanged);
       setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
+      setOverlays(bundle.overlays ?? []);
+      setViewCommit(null);
       setQaMessages(bundle.qaMessages);
       setActiveStepId(bundle.context?.activeStepId ?? null);
       if (bundle.plans.length > 0) {
@@ -415,6 +424,8 @@ export function App() {
           setRightTab('diagrams');
         } else if (ev.type === 'diagram_deleted') {
           setDiagrams((prev) => prev.filter((d) => d.id !== ev.diagramId));
+        } else if (ev.type === 'overlays_changed') {
+          setOverlays(ev.overlays);
         }
       } catch {
         // ignore malformed event
@@ -469,6 +480,8 @@ export function App() {
       setCommitChanged(!!bundle.commitChanged);
       setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
+      setOverlays(bundle.overlays ?? []);
+      setViewCommit(null);
       setQaMessages(bundle.qaMessages);
       if (bundle.plans.length > 0) {
         setActiveRouteKey(`plan:${bundle.plans[0].id}`);
@@ -1162,6 +1175,77 @@ export function App() {
     [activeProject, activeFile, focusTarget?.line, handleNavigateLocation, notify]
   );
 
+  const handleExportOverlay = async () => {
+    if (!activeProject) return;
+    try {
+      const res = await api.exportOverlay(activeProject.id);
+      const blob = new Blob([JSON.stringify(res.overlay, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${res.overlay.name.replace(/[^\w\u4e00-\u9fa5@.-]+/g, '_')}.overlay.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify(`已导出伴读包（同时备份至 ${res.sidecarPath}）`);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleImportOverlayFile = async (file: File) => {
+    if (!activeProject) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await api.importOverlay(activeProject.id, { overlay: parsed });
+      setOverlays(res.overlays);
+      if (activeFile) {
+        await loadFile(activeProject.id, activeFile, undefined, undefined, false);
+      }
+      notify(`已叠加只读伴读层「${res.layer.name}」(${res.layer.annotationCount} 条)`);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleToggleOverlay = async (layerId: string, enabled: boolean) => {
+    if (!activeProject) return;
+    try {
+      const res = await api.updateOverlay(layerId, { enabled });
+      setOverlays(res.overlays);
+      if (activeFile) {
+        await loadFile(activeProject.id, activeFile, undefined, undefined, false);
+      }
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleDeleteOverlay = async (layerId: string) => {
+    if (!activeProject) return;
+    try {
+      const res = await api.deleteOverlay(layerId);
+      setOverlays(res.overlays);
+      if (activeFile) {
+        await loadFile(activeProject.id, activeFile, undefined, undefined, false);
+      }
+      notify('已移除只读伴读层');
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleViewAtCommit = async (commit: string | null) => {
+    if (!activeProject) return;
+    setViewCommit(commit);
+    if (activeFile) {
+      await loadFile(activeProject.id, activeFile, undefined, undefined, false, 'file_tree', commit);
+    }
+    notify(commit ? `已切换至只读历史版本 @${commit}` : '已切回当前工作区代码');
+  };
+
   const handleCloseTab = (fp: string) => {
     setOpenFiles((prev) => {
       const idx = prev.indexOf(fp);
@@ -1558,6 +1642,8 @@ export function App() {
                 onAddCustomModel={handleAddCustomModel}
                 showOverview={showOverview}
                 onOpenOverview={() => setShowOverview(true)}
+                viewCommit={viewCommit}
+                onClearViewCommit={() => void handleViewAtCommit(null)}
                 overviewSlot={
                   <ProjectOverview
                     project={activeProject}
@@ -1681,6 +1767,13 @@ export function App() {
                   onAddCustomModel={handleAddCustomModel}
                   qaMessages={qaMessages}
                   fileAnnotations={fileAnnotations}
+                  overlays={overlays}
+                  viewCommit={viewCommit}
+                  onExportOverlay={() => void handleExportOverlay()}
+                  onImportOverlayFile={(f) => void handleImportOverlayFile(f)}
+                  onToggleOverlay={(id, en) => void handleToggleOverlay(id, en)}
+                  onDeleteOverlay={(id) => void handleDeleteOverlay(id)}
+                  onViewAtCommit={(c) => void handleViewAtCommit(c)}
                   streamingText={streamingText}
                   streamingStatus={streamingStatus}
                   asking={asking}

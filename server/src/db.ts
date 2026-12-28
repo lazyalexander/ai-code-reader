@@ -13,6 +13,8 @@ import type {
   FileGuide,
   FileGuideItem,
   GuideMode,
+  OverlayAnnotationEntry,
+  OverlayLayer,
   PlanStep,
   Project,
   PySymbolInfo,
@@ -183,6 +185,19 @@ export class ReaderDatabase {
         mermaid_code TEXT NOT NULL,
         node_links_json TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS overlay_layers (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        base_commit TEXT,
+        base_branch TEXT,
+        source_path TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        annotations_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -1064,6 +1079,102 @@ export class ReaderDatabase {
 
     return lines.join('\n');
   }
+
+  // --- Read-only Overlay Layers ---
+
+  listOverlayLayers(projectId: string): OverlayLayer[] {
+    const rows = this.db
+      .prepare('SELECT * FROM overlay_layers WHERE project_id = ? ORDER BY updated_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapOverlayLayer);
+  }
+
+  getOverlayLayer(id: string): OverlayLayer | null {
+    const row = this.db
+      .prepare('SELECT * FROM overlay_layers WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapOverlayLayer(row) : null;
+  }
+
+  upsertOverlayLayer(input: {
+    id?: string;
+    projectId: string;
+    name: string;
+    baseCommit: string | null;
+    baseBranch: string | null;
+    sourcePath?: string | null;
+    enabled?: boolean;
+    annotations: OverlayAnnotationEntry[];
+  }): OverlayLayer {
+    const now = nowIso();
+    const id = input.id || randomUUID();
+    const existing = input.id ? this.getOverlayLayer(input.id) : null;
+    const json = JSON.stringify(input.annotations);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE overlay_layers
+           SET name = ?, base_commit = ?, base_branch = ?, source_path = ?,
+               enabled = ?, annotations_json = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.name,
+          input.baseCommit,
+          input.baseBranch,
+          input.sourcePath ?? null,
+          (input.enabled ?? existing.enabled) ? 1 : 0,
+          json,
+          now,
+          id
+        );
+      return this.getOverlayLayer(id)!;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO overlay_layers (
+           id, project_id, name, base_commit, base_branch, source_path, enabled, annotations_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.name,
+        input.baseCommit,
+        input.baseBranch,
+        input.sourcePath ?? null,
+        (input.enabled ?? true) ? 1 : 0,
+        json,
+        now,
+        now
+      );
+    return this.getOverlayLayer(id)!;
+  }
+
+  updateOverlayLayer(
+    id: string,
+    patch: { name?: string; enabled?: boolean }
+  ): OverlayLayer | null {
+    const existing = this.getOverlayLayer(id);
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE overlay_layers SET name = ?, enabled = ?, updated_at = ? WHERE id = ?')
+      .run(
+        patch.name !== undefined ? patch.name : existing.name,
+        (patch.enabled !== undefined ? patch.enabled : existing.enabled) ? 1 : 0,
+        nowIso(),
+        id
+      );
+    return this.getOverlayLayer(id);
+  }
+
+  deleteOverlayLayer(id: string): { deleted: boolean; projectId?: string } {
+    const existing = this.getOverlayLayer(id);
+    if (!existing) return { deleted: false };
+    this.db.prepare('DELETE FROM overlay_layers WHERE id = ?').run(id);
+    return { deleted: true, projectId: existing.projectId };
+  }
 }
 
 function mapProject(row: Record<string, unknown>): Project {
@@ -1180,6 +1291,28 @@ function mapDiagram(row: Record<string, unknown>): Diagram {
     mermaidCode: String(row.mermaid_code),
     nodeLinks: JSON.parse(String(row.node_links_json)) as Record<string, DiagramNodeLink>,
     description: String(row.description ?? ''),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapOverlayLayer(row: Record<string, unknown>): OverlayLayer {
+  let annotations: OverlayAnnotationEntry[] = [];
+  try {
+    annotations = JSON.parse(String(row.annotations_json || '[]')) as OverlayAnnotationEntry[];
+  } catch {
+    annotations = [];
+  }
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    name: String(row.name),
+    baseCommit: row.base_commit ? String(row.base_commit) : null,
+    baseBranch: row.base_branch ? String(row.base_branch) : null,
+    sourcePath: row.source_path ? String(row.source_path) : null,
+    enabled: Number(row.enabled) !== 0,
+    annotationCount: annotations.length,
+    annotations,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
