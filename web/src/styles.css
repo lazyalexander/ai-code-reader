@@ -692,10 +692,15 @@ textarea {
   box-shadow: 0 0 8px rgba(96, 165, 250, 0.7);
 }
 
+.monaco-editor .view-zones {
+  z-index: 5 !important;
+  pointer-events: none;
+}
+
 .codereader-viewzone {
-  padding: 5px 18px 9px 12px;
+  padding: 5px 24px 9px 12px;
   box-sizing: border-box;
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .codereader-note-card {
@@ -709,6 +714,9 @@ textarea {
   font-size: 12px;
   line-height: 1.55;
   box-shadow: var(--shadow-sm);
+  pointer-events: auto;
+  max-width: min(760px, calc(100% - 88px));
+  box-sizing: border-box;
 }
 
 /* Right QA Drawer */
