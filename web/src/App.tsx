@@ -23,6 +23,7 @@ import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
 import { ReadingPlanPanel } from './components/ReadingPlanPanel';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
+import { buildFileBadges } from './readingStatus';
 import type {
   Annotation,
   Diagram,
@@ -1034,6 +1035,11 @@ export function App() {
     [annotations, activeFile]
   );
 
+  const fileBadges = useMemo(
+    () => buildFileBadges({ plans, fileGuides, annotations, trail }),
+    [plans, fileGuides, annotations, trail]
+  );
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -1205,6 +1211,7 @@ export function App() {
                     <FileTree
                       projectId={activeProject.id}
                       activeFile={activeFile}
+                      fileBadges={fileBadges}
                       onSelectFile={(fp) => void loadFile(activeProject.id, fp)}
                     />
                   )}

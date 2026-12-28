@@ -1,15 +1,25 @@
 import { ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { rollupDir, type FileBadge, type FileReadState } from '../readingStatus';
 import type { TreeEntry } from '../types';
 
 interface FileTreeProps {
   projectId: string;
   activeFile: string | null;
+  fileBadges?: Map<string, FileBadge>;
   onSelectFile: (filePath: string) => void;
 }
 
-export function FileTree({ projectId, activeFile, onSelectFile }: FileTreeProps) {
+const STATE_LABELS: Record<FileReadState, string> = {
+  done: '已完成阅读',
+  reading: '阅读中',
+  question: '有疑问待解决',
+  visited: '已浏览',
+  unread: '未读',
+};
+
+export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: FileTreeProps) {
   const [rootEntries, setRootEntries] = useState<TreeEntry[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [childrenMap, setChildrenMap] = useState<Record<string, TreeEntry[]>>({});
@@ -56,6 +66,8 @@ export function FileTree({ projectId, activeFile, onSelectFile }: FileTreeProps)
       const isDir = entry.type === 'dir';
       const isOpen = !!expanded[entry.path];
       const isActive = !isDir && activeFile === entry.path;
+      const badge = !isDir && fileBadges ? fileBadges.get(entry.path) : undefined;
+      const rollup = isDir && fileBadges ? rollupDir(fileBadges, entry.path) : null;
 
       return (
         <div key={entry.path}>
@@ -67,21 +79,29 @@ export function FileTree({ projectId, activeFile, onSelectFile }: FileTreeProps)
           >
             {isDir ? (
               <>
-                {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                {isOpen ? <ChevronDown size={14} style={{ flexShrink: 0 }} /> : <ChevronRight size={14} style={{ flexShrink: 0 }} />}
                 {isOpen ? (
-                  <FolderOpen size={14} color="#58a6ff" />
+                  <FolderOpen size={14} color="#58a6ff" style={{ flexShrink: 0 }} />
                 ) : (
-                  <Folder size={14} color="#8b949e" />
+                  <Folder size={14} color="#8b949e" style={{ flexShrink: 0 }} />
                 )}
               </>
             ) : (
               <>
-                <span style={{ width: 14 }} />
-                <FileCode2 size={14} color={isActive ? '#58a6ff' : '#8b949e'} />
+                <span style={{ width: 14, flexShrink: 0 }} />
+                <FileCode2 size={14} color={isActive ? '#58a6ff' : '#8b949e'} style={{ flexShrink: 0 }} />
               </>
+            )}
+            {!isDir && badge && badge.state !== 'unread' && (
+              <span
+                className={`tree-dot ${badge.state}`}
+                title={STATE_LABELS[badge.state]}
+              />
             )}
             <span
               style={{
+                flex: 1,
+                minWidth: 0,
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
@@ -89,6 +109,38 @@ export function FileTree({ projectId, activeFile, onSelectFile }: FileTreeProps)
             >
               {entry.name}
             </span>
+            {!isDir && badge && badge.annotationCount > 0 && (
+              <span
+                className={`tree-badge ${badge.staleCount > 0 ? 'warn' : ''}`}
+                title={
+                  badge.staleCount > 0
+                    ? `${badge.annotationCount} 条注释（${badge.staleCount} 条需核对）`
+                    : `${badge.annotationCount} 条注释`
+                }
+              >
+                {badge.annotationCount}
+              </span>
+            )}
+            {isDir && !isOpen && rollup && rollup.annotationCount > 0 && (
+              <span
+                className={`tree-badge ${rollup.staleCount > 0 ? 'warn' : ''}`}
+                title={
+                  rollup.staleCount > 0
+                    ? `目录下共 ${rollup.annotationCount} 条注释（${rollup.staleCount} 条需核对）`
+                    : `目录下共 ${rollup.annotationCount} 条注释`
+                }
+              >
+                {rollup.annotationCount}
+              </span>
+            )}
+            {isDir && rollup && rollup.total > 0 && (
+              <span
+                className={`tree-rollup ${rollup.done === rollup.total ? 'done' : ''}`}
+                title={`阅读进度：已完成 ${rollup.done} / ${rollup.total}`}
+              >
+                {rollup.done}/{rollup.total}
+              </span>
+            )}
           </div>
           {isDir && isOpen && (
             <div>
