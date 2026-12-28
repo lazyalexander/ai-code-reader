@@ -942,23 +942,38 @@ textarea {
   padding: 5px 8px;
 }
 
-/* Mermaid Diagram Fullscreen Modal & Interactive Nodes */
+/* Mermaid Diagram Resizable Modal & Interactive Nodes */
+.diagram-canvas-viewport {
+  overflow: auto;
+  flex: 1;
+  min-height: 160px;
+  background: var(--bg);
+  cursor: grab;
+  position: relative;
+}
+
+.diagram-canvas-viewport.panning {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.diagram-zoom-slider {
+  width: 110px;
+  accent-color: #60a5fa;
+  cursor: pointer;
+}
+
 .diagram-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 100;
   background: rgba(4, 7, 12, 0.78);
   backdrop-filter: blur(8px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
   animation: fadeSlideIn 0.15s ease-out;
 }
 
 .diagram-modal {
-  width: min(1260px, 94vw);
-  height: min(860px, 90vh);
+  position: fixed;
   background: var(--bg);
   border: 1px solid rgba(96, 165, 250, 0.35);
   border-radius: 12px;
@@ -968,13 +983,90 @@ textarea {
   box-shadow: var(--shadow-lg);
 }
 
+.diagram-modal.maximized {
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+
 .diagram-modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 16px;
+  gap: 12px;
+  padding: 10px 14px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.diagram-resize-n {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 10;
+}
+
+.diagram-resize-s {
+  position: absolute;
+  bottom: 0;
+  left: 10px;
+  right: 18px;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 10;
+}
+
+.diagram-resize-e {
+  position: absolute;
+  top: 10px;
+  bottom: 18px;
+  right: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 10;
+}
+
+.diagram-resize-w {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 10;
+}
+
+.diagram-resize-se {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  z-index: 12;
+  background: linear-gradient(
+    135deg,
+    transparent 0%,
+    transparent 38%,
+    rgba(148, 163, 184, 0.55) 38%,
+    rgba(148, 163, 184, 0.55) 48%,
+    transparent 48%,
+    transparent 62%,
+    rgba(148, 163, 184, 0.75) 62%,
+    rgba(148, 163, 184, 0.75) 72%,
+    transparent 72%,
+    transparent 84%,
+    rgba(96, 165, 250, 0.9) 84%,
+    rgba(96, 165, 250, 0.9) 94%,
+    transparent 94%
+  );
+  border-bottom-right-radius: 10px;
 }
 
 svg [data-linked='true']:hover rect,

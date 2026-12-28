@@ -5,6 +5,7 @@ import {
   GitBranch,
   Loader2,
   Maximize2,
+  Minimize2,
   Sparkles,
   Trash2,
   X,
@@ -12,7 +13,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import mermaid from 'mermaid';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types';
 
 mermaid.initialize({
@@ -55,22 +56,89 @@ const KIND_LABELS: Record<DiagramKind, string> = {
   class: '类图',
 };
 
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 5.0;
+const MODAL_MIN_W = 520;
+const MODAL_MIN_H = 340;
+const MODAL_SIZE_KEY = 'codereader.diagramModalSize';
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
+}
+
+function loadSavedModalSize(): { width: number; height: number } | null {
+  try {
+    const raw = localStorage.getItem(MODAL_SIZE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { width?: number; height?: number };
+    if (
+      typeof parsed.width === 'number' &&
+      Number.isFinite(parsed.width) &&
+      typeof parsed.height === 'number' &&
+      Number.isFinite(parsed.height)
+    ) {
+      return { width: parsed.width, height: parsed.height };
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+  return null;
+}
+
+function getInitialModalBox(): { x: number; y: number; width: number; height: number } {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const saved = loadSavedModalSize();
+  const maxW = Math.max(MODAL_MIN_W, vw - 24);
+  const maxH = Math.max(MODAL_MIN_H, vh - 24);
+  const width = clamp(saved?.width ?? Math.round(vw * 0.92), MODAL_MIN_W, maxW);
+  const height = clamp(saved?.height ?? Math.round(vh * 0.9), MODAL_MIN_H, maxH);
+  const x = Math.max(12, Math.round((vw - width) / 2));
+  const y = Math.max(12, Math.round((vh - height) / 2));
+  return { x, y, width, height };
+}
+
 function MermaidCanvas({
   diagram,
   zoom,
+  onZoomChange,
+  onNaturalSize,
   onJumpToLink,
 }: {
   diagram: Diagram;
   zoom: number;
+  onZoomChange?: (nextZoom: number) => void;
+  onNaturalSize?: (size: { width: number; height: number }, viewportWidth: number) => void;
   onJumpToLink: (link: DiagramNodeLink) => void;
 }) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const uid = useId().replace(/:/g, '_');
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
+  const onJumpToLinkRef = useRef(onJumpToLink);
+  onJumpToLinkRef.current = onJumpToLink;
+  const onNaturalSizeRef = useRef(onNaturalSize);
+  onNaturalSizeRef.current = onNaturalSize;
+
+  const didDragRef = useRef(false);
+  const panStateRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setRenderError(null);
+    setNaturalSize(null);
 
     const render = async () => {
       try {
@@ -78,11 +146,37 @@ function MermaidCanvas({
         if (cancelled || !containerRef.current) return;
         containerRef.current.innerHTML = svg;
 
-        // Wire clickable nodes for flowchart/class/state SVGs
         const svgEl = containerRef.current.querySelector('svg');
         if (!svgEl) return;
+
+        // Read natural vector dimensions from viewBox, falling back to attributes or bounding box
+        const vb = svgEl.viewBox?.baseVal;
+        let natW = vb && vb.width > 0 ? vb.width : 0;
+        let natH = vb && vb.height > 0 ? vb.height : 0;
+        if (!natW || !natH) {
+          const wAttr = parseFloat(svgEl.getAttribute('width') || '');
+          const hAttr = parseFloat(svgEl.getAttribute('height') || '');
+          if (wAttr > 0 && hAttr > 0) {
+            natW = wAttr;
+            natH = hAttr;
+          } else {
+            const rect = svgEl.getBoundingClientRect();
+            natW = rect.width || 800;
+            natH = rect.height || 600;
+          }
+        }
+
+        // Remove fixed/100% attributes so SVG scales crisply via CSS width (no blurry transform: scale)
+        svgEl.removeAttribute('width');
+        svgEl.removeAttribute('height');
         svgEl.style.maxWidth = 'none';
+        svgEl.style.display = 'block';
         svgEl.style.height = 'auto';
+        svgEl.style.width = `${Math.max(120, Math.round(natW * zoomRef.current))}px`;
+
+        const size = { width: natW, height: natH };
+        setNaturalSize(size);
+        onNaturalSizeRef.current?.(size, viewportRef.current?.clientWidth ?? 800);
 
         const entries = Object.entries(diagram.nodeLinks);
         if (entries.length === 0) return;
@@ -104,7 +198,8 @@ function MermaidCanvas({
             g.setAttribute('data-linked', 'true');
             g.addEventListener('click', (e) => {
               e.stopPropagation();
-              onJumpToLink(link);
+              if (didDragRef.current) return;
+              onJumpToLinkRef.current(link);
             });
           }
         });
@@ -119,7 +214,92 @@ function MermaidCanvas({
     return () => {
       cancelled = true;
     };
-  }, [diagram.id, diagram.mermaidCode, diagram.nodeLinks, uid, onJumpToLink]);
+  }, [diagram.id, diagram.mermaidCode, diagram.nodeLinks, uid]);
+
+  // Apply crisp vector width scaling whenever zoom changes (no re-render needed)
+  useEffect(() => {
+    if (!naturalSize || !containerRef.current) return;
+    const svgEl = containerRef.current.querySelector('svg');
+    if (!svgEl) return;
+    svgEl.style.width = `${Math.max(120, Math.round(naturalSize.width * zoom))}px`;
+  }, [zoom, naturalSize]);
+
+  // Trackpad pinch & Cmd/Ctrl + Wheel zoom centered at pointer
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !onZoomChangeRef.current) return;
+      e.preventDefault();
+      const curZoom = zoomRef.current;
+      const nextZoom = clamp(
+        +(curZoom * Math.exp(-e.deltaY * 0.0045)).toFixed(2),
+        MIN_ZOOM,
+        MAX_ZOOM
+      );
+      if (nextZoom === curZoom) return;
+
+      const rect = vp.getBoundingClientRect();
+      const offsetX = e.clientX - rect.left;
+      const offsetY = e.clientY - rect.top;
+      const contentX = vp.scrollLeft + offsetX;
+      const contentY = vp.scrollTop + offsetY;
+      const ratio = nextZoom / curZoom;
+
+      onZoomChangeRef.current(nextZoom);
+      requestAnimationFrame(() => {
+        vp.scrollLeft = contentX * ratio - offsetX;
+        vp.scrollTop = contentY * ratio - offsetY;
+      });
+    };
+
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [renderError]);
+
+  // Left-mouse click-and-drag panning
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !viewportRef.current) return;
+    const vp = viewportRef.current;
+    didDragRef.current = false;
+    panStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: vp.scrollLeft,
+      scrollTop: vp.scrollTop,
+    };
+    setIsPanning(true);
+  };
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onMove = (e: MouseEvent) => {
+      const state = panStateRef.current;
+      const vp = viewportRef.current;
+      if (!state || !vp) return;
+      const dx = e.clientX - state.startX;
+      const dy = e.clientY - state.startY;
+      if (Math.hypot(dx, dy) > 4) {
+        didDragRef.current = true;
+      }
+      vp.scrollLeft = state.scrollLeft - dx;
+      vp.scrollTop = state.scrollTop - dy;
+    };
+    const onUp = () => {
+      panStateRef.current = null;
+      setIsPanning(false);
+      // Reset drag flag right after click events settle
+      window.setTimeout(() => {
+        didDragRef.current = false;
+      }, 0);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isPanning]);
 
   if (renderError) {
     return (
@@ -144,15 +324,12 @@ function MermaidCanvas({
   }
 
   return (
-    <div style={{ overflow: 'auto', flex: 1, minHeight: 160, padding: 8 }}>
-      <div
-        ref={containerRef}
-        style={{
-          transform: `scale(${zoom})`,
-          transformOrigin: 'top left',
-          display: 'inline-block',
-        }}
-      />
+    <div
+      ref={viewportRef}
+      className={`diagram-canvas-viewport ${isPanning ? 'panning' : ''}`}
+      onMouseDown={handleMouseDown}
+    >
+      <div ref={containerRef} style={{ display: 'inline-block', padding: 12 }} />
     </div>
   );
 }
@@ -173,8 +350,150 @@ export function DiagramPanel({
   const [kind, setKind] = useState<Exclude<DiagramKind, 'dep_graph'>>('sequence');
   const [showCode, setShowCode] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [sidebarNaturalSize, setSidebarNaturalSize] = useState<{ width: number; height: number } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [modalZoom, setModalZoom] = useState(1);
+  const [modalMaximized, setModalMaximized] = useState(false);
+  const [modalBox, setModalBox] = useState<{ x: number; y: number; width: number; height: number }>(() =>
+    getInitialModalBox()
+  );
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
   const [copied, setCopied] = useState(false);
+  const modalBoxRef = useRef(modalBox);
+  modalBoxRef.current = modalBox;
+  const sidebarViewportWidthRef = useRef(360);
+  const modalViewportWidthRef = useRef(1100);
+  const dragStateRef = useRef<{
+    kind: 'move' | 'n' | 's' | 'e' | 'w' | 'se';
+    startX: number;
+    startY: number;
+    orig: { x: number; y: number; width: number; height: number };
+  } | null>(null);
+  const [activeDragKind, setActiveDragKind] = useState<'move' | 'n' | 's' | 'e' | 'w' | 'se' | null>(null);
+
+  const openModal = () => {
+    setModalBox(getInitialModalBox());
+    setModalMaximized(false);
+    setModalZoom(1);
+    setFullscreen(true);
+  };
+
+  // Close modal on Esc
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreen]);
+
+  // Modal move / resize drag handling
+  const startModalDrag = (
+    kind: 'move' | 'n' | 's' | 'e' | 'w' | 'se',
+    e: React.MouseEvent
+  ) => {
+    if (e.button !== 0 || modalMaximized) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragStateRef.current = {
+      kind,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig: { ...modalBoxRef.current },
+    };
+    setActiveDragKind(kind);
+  };
+
+  useEffect(() => {
+    if (!activeDragKind) return;
+    const onMove = (e: MouseEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      const dx = e.clientX - ds.startX;
+      const dy = e.clientY - ds.startY;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const { x, y, width, height } = ds.orig;
+
+      if (ds.kind === 'move') {
+        const nextX = clamp(x + dx, 8, Math.max(8, vw - width - 8));
+        const nextY = clamp(y + dy, 8, Math.max(8, vh - height - 8));
+        setModalBox({ x: nextX, y: nextY, width, height });
+        return;
+      }
+
+      let nextX = x;
+      let nextY = y;
+      let nextW = width;
+      let nextH = height;
+
+      if (ds.kind === 'e' || ds.kind === 'se') {
+        nextW = clamp(width + dx, MODAL_MIN_W, vw - x - 8);
+      }
+      if (ds.kind === 's' || ds.kind === 'se') {
+        nextH = clamp(height + dy, MODAL_MIN_H, vh - y - 8);
+      }
+      if (ds.kind === 'w') {
+        const right = x + width;
+        nextW = clamp(width - dx, MODAL_MIN_W, right - 8);
+        nextX = right - nextW;
+      }
+      if (ds.kind === 'n') {
+        const bottom = y + height;
+        nextH = clamp(height - dy, MODAL_MIN_H, bottom - 8);
+        nextY = bottom - nextH;
+      }
+
+      setModalBox({ x: nextX, y: nextY, width: nextW, height: nextH });
+    };
+
+    const onUp = () => {
+      const ds = dragStateRef.current;
+      if (ds && ds.kind !== 'move') {
+        try {
+          localStorage.setItem(
+            MODAL_SIZE_KEY,
+            JSON.stringify({
+              width: modalBoxRef.current.width,
+              height: modalBoxRef.current.height,
+            })
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }
+      dragStateRef.current = null;
+      setActiveDragKind(null);
+    };
+
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [activeDragKind]);
+
+  const handleFitSidebar = useCallback(() => {
+    if (!sidebarNaturalSize) return;
+    const target = clamp(
+      +((Math.max(180, sidebarViewportWidthRef.current - 32)) / sidebarNaturalSize.width).toFixed(2),
+      MIN_ZOOM,
+      MAX_ZOOM
+    );
+    setZoom(target);
+  }, [sidebarNaturalSize]);
+
+  const handleFitModal = useCallback(() => {
+    const size = naturalSize ?? sidebarNaturalSize;
+    if (!size) return;
+    const availW = (modalMaximized ? window.innerWidth : modalBoxRef.current.width) - 40;
+    const target = clamp(+(Math.max(240, availW) / size.width).toFixed(2), MIN_ZOOM, MAX_ZOOM);
+    setModalZoom(target);
+  }, [naturalSize, sidebarNaturalSize, modalMaximized]);
 
   const latestId = diagrams[0]?.id ?? '';
   useEffect(() => {
@@ -313,16 +632,53 @@ export function DiagramPanel({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
+                title="缩小"
+              >
                 <ZoomOut size={12} />
               </button>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', minWidth: 36, textAlign: 'center' }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 38, padding: '2px 4px', fontFamily: 'var(--font-mono)' }}
+                onClick={() => setZoom(1)}
+                title="点击重置为 100% (1:1)"
+              >
                 {Math.round(zoom * 100)}%
-              </span>
-              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
+                title="放大"
+              >
                 <ZoomIn size={12} />
               </button>
-              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={() => setFullscreen(true)} title="放大全屏查看">
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={handleFitSidebar}
+                disabled={!sidebarNaturalSize}
+                title="适应侧栏宽度"
+              >
+                适应
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={() => setZoom(1)}
+                title="还原 1:1 原始清晰度"
+              >
+                1:1
+              </button>
+              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={openModal} title="放大并自由调整窗口大小">
                 <Maximize2 size={12} />
                 放大
               </button>
@@ -366,6 +722,11 @@ export function DiagramPanel({
             <MermaidCanvas
               diagram={activeDiagram}
               zoom={zoom}
+              onZoomChange={setZoom}
+              onNaturalSize={(size, vpW) => {
+                setSidebarNaturalSize(size);
+                sidebarViewportWidthRef.current = vpW;
+              }}
               onJumpToLink={onJumpToLink}
             />
           )}
@@ -407,31 +768,156 @@ export function DiagramPanel({
         </div>
       )}
 
-      {/* Fullscreen Modal for Large Diagrams */}
+      {/* Resizable, Draggable & Maximizable Modal for Large Diagrams */}
       {fullscreen && activeDiagram && (
-        <div className="diagram-modal-backdrop" onClick={() => setFullscreen(false)}>
-          <div className="diagram-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="diagram-modal-header">
-              <div style={{ fontWeight: 600 }}>
-                [{KIND_LABELS[activeDiagram.kind]}] {activeDiagram.title}
+        <div
+          className="diagram-modal-backdrop"
+          style={modalMaximized ? { padding: 0 } : undefined}
+          onClick={() => setFullscreen(false)}
+        >
+          <div
+            className={`diagram-modal ${modalMaximized ? 'maximized' : ''}`}
+            style={
+              modalMaximized
+                ? undefined
+                : {
+                    left: modalBox.x,
+                    top: modalBox.y,
+                    width: modalBox.width,
+                    height: modalBox.height,
+                  }
+            }
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="diagram-modal-header"
+              style={{ cursor: modalMaximized ? 'default' : 'move' }}
+              onMouseDown={(e) => {
+                if ((e.target as HTMLElement).closest('button, input, select')) return;
+                startModalDrag('move', e);
+              }}
+              onDoubleClick={(e) => {
+                if ((e.target as HTMLElement).closest('button, input, select')) return;
+                setModalMaximized((v) => !v);
+              }}
+            >
+              <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 13.5,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  [{KIND_LABELS[activeDiagram.kind]}] {activeDiagram.title}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  拖拽画布平移 · 双指捏合/⌘+滚轮缩放 · 拖拽边框调整窗口 · 点击节点跳转
+                </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  点击节点自动关闭并跳转到源码
-                </span>
-                <button type="button" className="btn-ghost" onClick={() => setFullscreen(false)}>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '3px 7px' }}
+                  onClick={() => setModalZoom((z) => clamp(+(z - 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
+                  title="缩小"
+                >
+                  <ZoomOut size={13} />
+                </button>
+                <input
+                  type="range"
+                  className="diagram-zoom-slider"
+                  min={20}
+                  max={500}
+                  step={5}
+                  value={Math.round(modalZoom * 100)}
+                  onChange={(e) => setModalZoom(clamp(Number(e.target.value) / 100, MIN_ZOOM, MAX_ZOOM))}
+                  title="拖动调整缩放比例 (20% - 500%)"
+                />
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11.5, color: 'var(--text)', minWidth: 44, fontFamily: 'var(--font-mono)' }}
+                  onClick={() => setModalZoom(1)}
+                  title="点击重置为 100% (1:1)"
+                >
+                  {Math.round(modalZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '3px 7px' }}
+                  onClick={() => setModalZoom((z) => clamp(+(z + 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
+                  title="放大"
+                >
+                  <ZoomIn size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '3px 8px', fontSize: 11.5 }}
+                  onClick={handleFitModal}
+                  disabled={!naturalSize && !sidebarNaturalSize}
+                  title="适应当前窗口宽度"
+                >
+                  适应窗口
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '3px 8px', fontSize: 11.5 }}
+                  onClick={() => setModalZoom(1)}
+                  title="还原 1:1 原始矢量尺寸"
+                >
+                  1:1
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '3px 8px', fontSize: 11.5 }}
+                  onClick={() => setModalMaximized((v) => !v)}
+                  title={modalMaximized ? '还原窗口尺寸' : '铺满全屏'}
+                >
+                  {modalMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                  {modalMaximized ? '还原窗口尺寸' : '铺满全屏'}
+                </button>
+                <button type="button" className="btn-ghost" onClick={() => setFullscreen(false)} title="关闭 (Esc)">
                   <X size={16} />
                 </button>
               </div>
             </div>
+
             <MermaidCanvas
               diagram={activeDiagram}
-              zoom={1.1}
+              zoom={modalZoom}
+              onZoomChange={setModalZoom}
+              onNaturalSize={(size, vpW) => {
+                setNaturalSize(size);
+                modalViewportWidthRef.current = vpW;
+              }}
               onJumpToLink={(link) => {
                 setFullscreen(false);
                 onJumpToLink(link);
               }}
             />
+
+            {!modalMaximized && (
+              <>
+                <div className="diagram-resize-n" onMouseDown={(e) => startModalDrag('n', e)} />
+                <div className="diagram-resize-s" onMouseDown={(e) => startModalDrag('s', e)} />
+                <div className="diagram-resize-e" onMouseDown={(e) => startModalDrag('e', e)} />
+                <div className="diagram-resize-w" onMouseDown={(e) => startModalDrag('w', e)} />
+                <div
+                  className="diagram-resize-se"
+                  title="拖拽调整窗口大小"
+                  onMouseDown={(e) => startModalDrag('se', e)}
+                />
+              </>
+            )}
           </div>
         </div>
       )}
