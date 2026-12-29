@@ -1141,6 +1141,22 @@ export function App() {
     [activeProject, activeFile, repoFiles, loadFile, triggerFocus]
   );
 
+  const handleJumpToFileLineAtCommit = useCallback(
+    (fp: string, ln: number | undefined, commit: string) => {
+      if (!activeProject) return;
+      const normRoot = activeProject.rootPath.replace(/\/+$/, '');
+      const stripped = fp.startsWith(normRoot + '/') ? fp.slice(normRoot.length + 1) : fp;
+      const resolved =
+        repoFiles.find((f) => f === stripped) ??
+        repoFiles.filter((f) => f.endsWith('/' + stripped)).sort((a, b) => a.length - b.length)[0] ??
+        stripped;
+      setViewCommit(commit);
+      void loadFile(activeProject.id, resolved, ln ?? 1, 1, true, 'file_tree', commit);
+      notify(`已打开 @${commit.slice(0, 7)} 时的只读代码（当前版本此处已改动）`);
+    },
+    [activeProject, repoFiles, loadFile, notify]
+  );
+
   const handleJumpToSymbol = useCallback(
     async (symbol: string, anchors: Array<{ filePath: string; line?: number }>) => {
       if (!activeProject) return;
@@ -1661,6 +1677,7 @@ export function App() {
                       onSelectGuideItem={(it, ln) => void handleSelectGuideItem(it, ln)}
                       onToggleGuideItemStatus={(id, st) => void handleToggleGuideStatus(id, st)}
                       onAskAboutQuestion={handleAskAboutQuestion}
+                      onViewAtCommit={(c) => void handleViewAtCommit(c)}
                     />
                   )}
                   {leftTab === 'search' && (
@@ -1813,6 +1830,7 @@ export function App() {
                       onGenerateAiDiagram={(o) => void handleGenerateAiDiagram(o)}
                       onDeleteDiagram={(id) => void handleDeleteDiagram(id)}
                       onJumpToLink={handleJumpDiagramLink}
+                      onViewAtCommit={(c) => void handleViewAtCommit(c)}
                     />
                   }
                   activeFile={activeFile}
@@ -1845,6 +1863,7 @@ export function App() {
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
                   onJumpToLine={(ln) => triggerFocus(ln)}
                   onJumpToFileLine={handleJumpToFileLine}
+                  onJumpToFileLineAtCommit={handleJumpToFileLineAtCommit}
                   onJumpToSymbol={(sym, anchors) => void handleJumpToSymbol(sym, anchors)}
                   onUpdateAnnotation={handleUpdateAnnotation}
                   onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}

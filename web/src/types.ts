@@ -66,12 +66,40 @@ export interface PlanStep {
   updatedAt: string;
 }
 
+export type VersionStatus = 'current' | 'unchanged' | 'stale' | 'unknown';
+
+export interface VersionInfo {
+  baseCommit: string | null;
+  currentCommit: string | null;
+  status: VersionStatus;
+  stale: boolean;
+  changedFiles: string[];
+}
+
+export interface StalenessCounts {
+  total: number;
+  current: number;
+  unchanged: number;
+  stale: number;
+  unknown: number;
+}
+
+export interface StalenessSummary {
+  currentCommit: string | null;
+  plans: StalenessCounts;
+  qaMessages: StalenessCounts;
+  fileGuides: StalenessCounts;
+  diagrams: StalenessCounts;
+}
+
 export interface ReadingPlan {
   id: string;
   projectId: string;
   title: string;
   topic: string;
   goal: string;
+  baseCommit: string | null;
+  version?: VersionInfo;
   createdAt: string;
   updatedAt: string;
   steps: PlanStep[];
@@ -148,6 +176,8 @@ export interface QaMessage {
   question: string;
   answerMd: string;
   promotedAnnotationId: string | null;
+  baseCommit: string | null;
+  version?: VersionInfo;
   createdAt: string;
 }
 
@@ -222,6 +252,8 @@ export interface FileGuide {
     scopedFiles: number;
     edgeCount: number;
   };
+  baseCommit: string | null;
+  version?: VersionInfo;
   createdAt: string;
   updatedAt: string;
   items: FileGuideItem[];
@@ -246,6 +278,8 @@ export interface Diagram {
   mermaidCode: string;
   nodeLinks: Record<string, DiagramNodeLink>;
   description: string;
+  baseCommit: string | null;
+  version?: VersionInfo;
   createdAt: string;
   updatedAt: string;
 }

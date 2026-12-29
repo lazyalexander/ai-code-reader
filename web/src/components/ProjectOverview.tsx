@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,7 +11,9 @@ import {
   MessageSquarePlus,
   Network,
   Search,
+  ShieldCheck,
 } from 'lucide-react';
+import { api } from '../api';
 import type {
   Annotation,
   Diagram,
@@ -20,6 +23,7 @@ import type {
   QaMessage,
   ReadingPlan,
   ReadingTrailEntry,
+  StalenessSummary,
 } from '../types';
 import type { AskQuestionPayload } from './CurriculumPanel';
 
@@ -99,6 +103,29 @@ export function ProjectOverview({
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 5);
 
+  const [staleness, setStaleness] = useState<StalenessSummary | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getStaleness(project.id)
+      .then((res) => {
+        if (!cancelled) setStaleness(res);
+      })
+      .catch(() => {
+        if (!cancelled) setStaleness(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    project.id,
+    project.pinnedCommit,
+    plans.length,
+    fileGuides.length,
+    qaMessages.length,
+    diagrams.length,
+  ]);
+
   return (
     <div className="overview-page">
       <div className="overview-inner">
@@ -163,6 +190,66 @@ export function ProjectOverview({
             </span>
           </div>
         </div>
+
+        {/* Version Health */}
+        {staleness && (
+          <div className="overview-section">
+            <div className="overview-section-title">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <ShieldCheck size={14} color="var(--accent)" />
+                版本健康
+                {staleness.currentCommit && (
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', fontWeight: 400 }}>
+                    @{staleness.currentCommit.slice(0, 7)}
+                  </span>
+                )}
+              </span>
+              {(() => {
+                const totalStale =
+                  staleness.plans.stale +
+                  staleness.fileGuides.stale +
+                  staleness.qaMessages.stale +
+                  staleness.diagrams.stale;
+                return (
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      color: totalStale > 0 ? 'var(--amber)' : 'var(--green)',
+                      fontWeight: 500,
+                    }}
+                  >
+                    {totalStale > 0 ? `${totalStale} 项已过期` : '全部最新或未改动'}
+                  </span>
+                );
+              })()}
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 8 }}>
+              {(
+                [
+                  ['阅读计划', staleness.plans],
+                  ['文件导读', staleness.fileGuides],
+                  ['伴读问答', staleness.qaMessages],
+                  ['架构图表', staleness.diagrams],
+                ] as const
+              ).map(([label, counts]) => (
+                <div key={label} className="overview-item-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: 12, fontWeight: 600 }}>
+                    <span>{label}</span>
+                    <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>{counts.total}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
+                    <span style={{ color: 'var(--green)' }}>最新 {counts.current}</span>
+                    <span>未改 {counts.unchanged}</span>
+                    <span style={{ color: counts.stale > 0 ? 'var(--amber)' : 'var(--text-muted)' }}>
+                      过期 {counts.stale}
+                    </span>
+                    {counts.unknown > 0 && <span>未知 {counts.unknown}</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Commit changed / stale annotations alert */}
         {(commitChanged || staleAnns.length > 0) && (

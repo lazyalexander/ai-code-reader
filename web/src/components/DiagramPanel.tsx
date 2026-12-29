@@ -15,6 +15,7 @@ import {
 import mermaid from 'mermaid';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types';
+import { VersionBar } from './CommitBadge';
 
 mermaid.initialize({
   startOnLoad: false,
@@ -46,6 +47,7 @@ interface DiagramPanelProps {
   }) => void;
   onDeleteDiagram: (id: string) => void;
   onJumpToLink: (link: DiagramNodeLink) => void;
+  onViewAtCommit?: (commit: string) => void;
 }
 
 const KIND_LABELS: Record<DiagramKind, string> = {
@@ -344,6 +346,7 @@ export function DiagramPanel({
   onGenerateAiDiagram,
   onDeleteDiagram,
   onJumpToLink,
+  onViewAtCommit,
 }: DiagramPanelProps) {
   const [selectedId, setSelectedId] = useState('');
   const [topic, setTopic] = useState('');
@@ -630,6 +633,30 @@ export function DiagramPanel({
                 <Trash2 size={13} color="var(--red)" />
               </button>
             </div>
+
+            <VersionBar
+              item={activeDiagram}
+              onRegenerate={
+                generating
+                  ? undefined
+                  : () => {
+                      if (activeDiagram.kind === 'dep_graph') {
+                        onCreateDepGraph({
+                          entryFile:
+                            Object.values(activeDiagram.nodeLinks)[0]?.filePath ??
+                            activeFile ??
+                            undefined,
+                        });
+                      } else {
+                        onGenerateAiDiagram({
+                          topic: activeDiagram.title,
+                          kind: activeDiagram.kind,
+                        });
+                      }
+                    }
+              }
+              onViewAtCommit={onViewAtCommit}
+            />
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
               <button

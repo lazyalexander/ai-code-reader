@@ -23,6 +23,7 @@ import type {
   ReadingPlan,
   StepStatus,
 } from '../types';
+import { VersionBar } from './CommitBadge';
 
 export interface AskQuestionPayload {
   routeTitle: string;
@@ -69,6 +70,7 @@ interface CurriculumPanelProps {
   onSelectGuideItem: (item: FileGuideItem, line?: number) => void;
   onToggleGuideItemStatus: (itemId: string, nextStatus: StepStatus) => void;
   onAskAboutQuestion: (payload: AskQuestionPayload) => void;
+  onViewAtCommit?: (commit: string) => void;
 }
 
 const NEXT_STATUS: Record<StepStatus, StepStatus> = {
@@ -118,6 +120,7 @@ export function CurriculumPanel({
   onSelectGuideItem,
   onToggleGuideItemStatus,
   onAskAboutQuestion,
+  onViewAtCommit,
 }: CurriculumPanelProps) {
   const totalRoutes = plans.length + guides.length;
   const [creatorOpen, setCreatorOpen] = useState(totalRoutes === 0);
@@ -525,6 +528,31 @@ export function CurriculumPanel({
               </button>
             )}
           </div>
+
+          {resolvedPlan && (
+            <VersionBar
+              item={resolvedPlan}
+              onRegenerate={generatingPlan ? undefined : () => onGeneratePlan(resolvedPlan.topic)}
+              onViewAtCommit={onViewAtCommit}
+            />
+          )}
+          {resolvedGuide && (
+            <VersionBar
+              item={resolvedGuide}
+              onRegenerate={
+                computingGuide || resolvedGuide.title.startsWith('专题')
+                  ? undefined
+                  : () =>
+                      onComputeGuide({
+                        mode: resolvedGuide.mode,
+                        entryFile: resolvedGuide.entryFile ?? undefined,
+                        scopePrefix: resolvedGuide.scopePrefix ?? undefined,
+                        refresh: false,
+                      })
+              }
+              onViewAtCommit={onViewAtCommit}
+            />
+          )}
 
           {resolvedGuide && (
             <div style={{ display: 'flex', gap: 6 }}>

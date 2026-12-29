@@ -17,6 +17,7 @@ import type {
   ReaderContext,
   ReadingTrailEntry,
   SearchMatch,
+  StalenessSummary,
   StepStatus,
   TrailSource,
   TreeEntry,
@@ -89,6 +90,10 @@ export const api = {
 
   getProject(projectId: string): Promise<ProjectBundle> {
     return requestJson(`/api/projects/${projectId}`);
+  },
+
+  getStaleness(projectId: string): Promise<StalenessSummary> {
+    return requestJson(`/api/projects/${projectId}/staleness`);
   },
 
   updateContext(

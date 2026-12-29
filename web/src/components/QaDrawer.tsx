@@ -1,5 +1,6 @@
 import { BookmarkPlus, CheckCircle2, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { CommitBadge, isStale } from './CommitBadge';
 import Markdown from 'react-markdown';
 import {
   allowFileUrlTransform,
@@ -50,6 +51,8 @@ interface QaDrawerProps {
   onPromoteQaToAnnotation: (qa: QaMessage) => void;
   onJumpToLine: (line: number) => void;
   onJumpToFileLine: (filePath: string, line?: number) => void;
+  /** Opens a file at a historical commit (used for links inside stale QA answers). */
+  onJumpToFileLineAtCommit?: (filePath: string, line: number | undefined, commit: string) => void;
   onJumpToSymbol?: (symbol: string, anchors: SymbolAnchor[]) => void;
   onUpdateAnnotation: (id: string, patch: { title: string; contentMd: string }) => Promise<void>;
   onDeleteAnnotation: (id: string) => void;
@@ -90,6 +93,7 @@ export function QaDrawer({
   onPromoteQaToAnnotation,
   onJumpToLine,
   onJumpToFileLine,
+  onJumpToFileLineAtCommit,
   onJumpToSymbol,
   onUpdateAnnotation,
   onDeleteAnnotation,
@@ -106,6 +110,10 @@ export function QaDrawer({
   const qaScrollRef = useRef<HTMLDivElement | null>(null);
   const onJumpToFileLineRef = useRef(onJumpToFileLine);
   onJumpToFileLineRef.current = onJumpToFileLine;
+  const onJumpAtCommitRef = useRef(onJumpToFileLineAtCommit);
+  onJumpAtCommitRef.current = onJumpToFileLineAtCommit;
+  const qaMessagesRef = useRef(qaMessages);
+  qaMessagesRef.current = qaMessages;
   const onJumpToSymbolRef = useRef(onJumpToSymbol);
   onJumpToSymbolRef.current = onJumpToSymbol;
 
@@ -124,7 +132,14 @@ export function QaDrawer({
 
   const triggerFileJump = useMemo(
     () => (filePath: string, line?: number, sourceQaId?: string) => {
-      preserveScrollJump(sourceQaId, () => onJumpToFileLineRef.current(filePath, line));
+      // Links inside stale answers open the code as it was when the answer was generated
+      const qa = sourceQaId ? qaMessagesRef.current.find((m) => m.id === sourceQaId) : undefined;
+      const atCommit = qa && isStale(qa) && qa.baseCommit && onJumpAtCommitRef.current ? qa.baseCommit : null;
+      preserveScrollJump(sourceQaId, () =>
+        atCommit
+          ? onJumpAtCommitRef.current!(filePath, line, atCommit)
+          : onJumpToFileLineRef.current(filePath, line)
+      );
     },
     []
   );
@@ -347,7 +362,13 @@ export function QaDrawer({
                   }}
                 >
                   <span style={{ fontWeight: 600, fontSize: 12.5 }}>{qa.question}</span>
+                  <CommitBadge item={qa} />
                 </div>
+                {isStale(qa) && qa.baseCommit && (
+                  <div className="qa-stale-note">
+                    当前版本相关代码已改动，点击文件链接将打开 @{qa.baseCommit.slice(0, 7)} 时的代码
+                  </div>
+                )}
                 {qa.filePath && (
                   <button
                     type="button"
