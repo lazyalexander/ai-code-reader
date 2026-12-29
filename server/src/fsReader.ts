@@ -496,6 +496,19 @@ export function commitExists(rootPath: string, commit: string): boolean {
   return res.status === 0;
 }
 
+/** Files changed between two commits (git diff --name-only base..current); null if unavailable. */
+export function gitChangedFiles(rootPath: string, base: string, current: string): string[] | null {
+  const re = /^[0-9a-fA-F]{4,40}$/;
+  if (!re.test(base.trim()) || !re.test(current.trim())) return null;
+  const res = spawnSync(
+    'git',
+    ['-C', path.resolve(rootPath), 'diff', '--name-only', `${base.trim()}..${current.trim()}`],
+    { encoding: 'utf8', timeout: 10000, maxBuffer: 8 * 1024 * 1024 }
+  );
+  if (res.error || res.status !== 0) return null;
+  return res.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
 // --- Annotation Re-anchoring (handles line drift after git pull / edits) ---
 
 export interface ReanchorResult {

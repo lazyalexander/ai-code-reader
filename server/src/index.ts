@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,12 +11,19 @@ import {
   buildTopicGuidePrompt,
   runAgyStream,
 } from './agyRunner.js';
-import { ReaderDatabase, hashSnippet } from './db.js';
+import {
+  ReaderDatabase,
+  computeVersionInfo,
+  currentCommit,
+  explainCacheKey,
+  hashSnippet,
+} from './db.js';
 import { eventBus } from './events.js';
 import {
   commitExists,
   describeContext,
   getGitHeadInfo,
+  gitChangedFiles,
   listAllFiles,
   listTree,
   readFileAtCommit,
@@ -28,6 +34,7 @@ import {
 } from './fsReader.js';
 import {
   buildTreeEntriesFromPaths,
+  fetchGitHubCompareFiles,
   fetchGitHubHeadInfo,
   fetchGitHubRawFile,
   fetchGitHubTreeFiles,
@@ -44,6 +51,7 @@ import {
   type PyDepGraph,
 } from './pyAnalyzer.js';
 import { resolveSymbolWithContext } from './symbolResolver.js';
+import type { Diagram, FileGuide, QaMessage, ReadingPlan } from './types.js';
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -170,7 +178,76 @@ function getProjectGitInfo(project: NonNullable<ReturnType<typeof db.getProject>
   return getGitHeadInfo(project.rootPath);
 }
 
-function buildProjectBundle(projectInput: NonNullable<ReturnType<typeof db.getProject>>) {
+type ProjectRow = NonNullable<ReturnType<typeof db.getProject>>;
+
+// --- Commit scoping & staleness ---
+
+/** Commit that new generated content is attributed to (pinned baseline, else live HEAD). */
+function resolveCurrentCommit(project: ProjectRow): string | null {
+  if (project.pinnedCommit) return project.pinnedCommit;
+  return currentCommit(project, getProjectGitInfo(project).commit);
+}
+
+const changedFilesMemo = new Map<string, string[]>();
+
+/** Files changed base..current: local git diff first, GitHub compare API (SQLite-cached) as fallback. */
+function changedFilesBetween(project: ProjectRow, base: string, current: string): string[] | null {
+  const memoKey = `${project.rootPath}|${base}..${current}`;
+  const memo = changedFilesMemo.get(memoKey);
+  if (memo) return memo;
+
+  const virtualRef = isGitHubVirtualPath(project.rootPath) ? parseGitHubOwnerRepo(project.rootPath) : null;
+  let result: string[] | null = virtualRef ? null : gitChangedFiles(project.rootPath, base, current);
+  if (result === null) {
+    const ghRef = virtualRef ?? parseGitHubOwnerRepo(getGitHeadInfo(project.rootPath).remoteUrl || '');
+    if (ghRef) {
+      const cacheKey = `compare:${ghRef.owner}/${ghRef.repo}@${base}...${current}`;
+      result = db.getCachedGitHubTree(cacheKey);
+      if (!result) {
+        try {
+          result = fetchGitHubCompareFiles(ghRef.owner, ghRef.repo, base, current);
+          db.setCachedGitHubTree(cacheKey, result);
+        } catch {
+          result = null;
+        }
+      }
+    }
+  }
+  if (result) changedFilesMemo.set(memoKey, result);
+  return result;
+}
+
+function versionFor(project: ProjectRow, current: string | null, base: string | null, files: string[]) {
+  return computeVersionInfo(base, current, files, (b, c) => changedFilesBetween(project, b, c));
+}
+
+function withPlanVersion(project: ProjectRow, current: string | null, plan: ReadingPlan): ReadingPlan {
+  return { ...plan, version: versionFor(project, current, plan.baseCommit, plan.steps.map((s) => s.filePath)) };
+}
+
+function withQaVersion(project: ProjectRow, current: string | null, qa: QaMessage): QaMessage {
+  return { ...qa, version: versionFor(project, current, qa.baseCommit, qa.filePath ? [qa.filePath] : []) };
+}
+
+function withGuideVersion(project: ProjectRow, current: string | null, guide: FileGuide): FileGuide {
+  return { ...guide, version: versionFor(project, current, guide.baseCommit, guide.items.map((i) => i.filePath)) };
+}
+
+function withDiagramVersion(project: ProjectRow, current: string | null, diagram: Diagram): Diagram {
+  const files = Object.values(diagram.nodeLinks ?? {}).map((l) => l.filePath);
+  return { ...diagram, version: versionFor(project, current, diagram.baseCommit, files) };
+}
+
+function versionedAssets(project: ProjectRow, current: string | null) {
+  return {
+    plans: db.listReadingPlans(project.id).map((p) => withPlanVersion(project, current, p)),
+    fileGuides: db.listFileGuides(project.id).map((g) => withGuideVersion(project, current, g)),
+    diagrams: db.listDiagrams(project.id).map((d) => withDiagramVersion(project, current, d)),
+    qaMessages: db.listQaMessages(project.id).map((q) => withQaVersion(project, current, q)),
+  };
+}
+
+function buildProjectBundle(projectInput: ProjectRow) {
   const gitInfo = getProjectGitInfo(projectInput);
   let project = projectInput;
   if (!project.pinnedCommit && gitInfo.commit) {
@@ -179,17 +256,18 @@ function buildProjectBundle(projectInput: NonNullable<ReturnType<typeof db.getPr
   const commitChanged = Boolean(
     project.pinnedCommit && gitInfo.commit && project.pinnedCommit !== gitInfo.commit
   );
+  const assets = versionedAssets(project, currentCommit(project, gitInfo.commit));
   return {
     project,
     gitInfo,
     commitChanged,
     context: db.getReaderContext(project.id),
-    plans: db.listReadingPlans(project.id),
-    fileGuides: db.listFileGuides(project.id),
-    diagrams: db.listDiagrams(project.id),
+    plans: assets.plans,
+    fileGuides: assets.fileGuides,
+    diagrams: assets.diagrams,
     annotations: db.listAnnotations(project.id),
     overlays: db.listOverlayLayers(project.id),
-    qaMessages: db.listQaMessages(project.id),
+    qaMessages: assets.qaMessages,
     trail: db.listTrailEntries(project.id),
   };
 }
@@ -590,7 +668,43 @@ app.get('/api/projects/:id/plans', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
-  res.json({ plans: db.listReadingPlans(project.id) });
+  const current = resolveCurrentCommit(project);
+  res.json({ plans: db.listReadingPlans(project.id).map((p) => withPlanVersion(project, current, p)) });
+});
+
+app.get('/api/projects/:id/qa', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const current = resolveCurrentCommit(project);
+  res.json({ qaMessages: db.listQaMessages(project.id).map((q) => withQaVersion(project, current, q)) });
+});
+
+app.get('/api/projects/:id/staleness', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const current = resolveCurrentCommit(project);
+  const assets = versionedAssets(project, current);
+  const summarize = (items: Array<{ version?: { status: string } }>) => {
+    const out = { total: items.length, current: 0, unchanged: 0, stale: 0, unknown: 0 };
+    for (const it of items) {
+      const st = (it.version?.status ?? 'unknown') as 'current' | 'unchanged' | 'stale' | 'unknown';
+      out[st]++;
+    }
+    return out;
+  };
+  res.json({
+    currentCommit: current,
+    plans: summarize(assets.plans),
+    qaMessages: summarize(assets.qaMessages),
+    fileGuides: summarize(assets.fileGuides),
+    diagrams: summarize(assets.diagrams),
+  });
 });
 
 app.patch('/api/steps/:stepId', (req, res) => {
@@ -1006,6 +1120,7 @@ app.post('/api/projects/:id/ask', async (req, res) => {
         endLine: context?.endLine ?? null,
         question: parsed.data.prompt,
         answerMd: fullText,
+        baseCommit: resolveCurrentCommit(project),
       });
       eventBus.emit({ type: 'qa_added', projectId: project.id, qa });
     }
@@ -1097,20 +1212,16 @@ app.post('/api/projects/:id/explain', async (req, res) => {
   const history = body.history && body.history.length ? body.history : undefined;
   const model = body.model || 'gemini-4-hydrogen-low';
 
-  const cacheKey = createHash('sha256')
-    .update(
-      JSON.stringify([
-        project.id,
-        check.path,
-        body.startLine,
-        body.endLine,
-        createHash('sha256').update(slice.content).digest('hex'),
-        body.preset,
-        questionText ?? '',
-        model,
-      ])
-    )
-    .digest('hex');
+  const explainCommit = resolveCurrentCommit(project);
+  const cacheKey = explainCacheKey({
+    projectId: project.id,
+    commit: explainCommit,
+    filePath: check.path,
+    startLine: body.startLine,
+    endLine: body.endLine,
+    snippet: slice.content,
+    extra: [body.preset, questionText ?? '', model],
+  });
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1178,6 +1289,7 @@ app.post('/api/projects/:id/explain', async (req, res) => {
         endLine: body.endLine,
         question: label,
         answerMd: fullText,
+        baseCommit: explainCommit,
       });
       eventBus.emit({ type: 'qa_added', projectId: project.id, qa });
     }
@@ -1195,8 +1307,9 @@ app.get('/api/projects/:id/file-guides', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
-  const guides = db.listFileGuides(project.id);
-  const cached = db.getDepGraphCache(project.id);
+  const current = resolveCurrentCommit(project);
+  const guides = db.listFileGuides(project.id).map((g) => withGuideVersion(project, current, g));
+  const cached = db.getDepGraphCache(project.id, current);
   let suggestedEntries: string[] = [];
   if (cached) {
     try {
@@ -1233,18 +1346,19 @@ app.post('/api/projects/:id/file-guides/compute', async (req, res) => {
     return;
   }
   const { mode, entryFile, scopePrefix, limit, refresh } = parsed.data;
+  const commit = resolveCurrentCommit(project);
 
   try {
     let graph: PyDepGraph | null = null;
     if (!refresh) {
-      const cached = db.getDepGraphCache(project.id);
+      const cached = db.getDepGraphCache(project.id, commit);
       if (cached) {
         graph = JSON.parse(cached.graphJson) as PyDepGraph;
       }
     }
     if (!graph) {
       graph = await extractPyDepGraph(project.rootPath, false);
-      db.putDepGraphCache(project.id, JSON.stringify(graph));
+      db.putDepGraphCache(project.id, commit, JSON.stringify(graph));
     }
 
     const computed = computeFileReadingOrder(graph, {
@@ -1266,6 +1380,7 @@ app.post('/api/projects/:id/file-guides/compute', async (req, res) => {
       scopePrefix: scopePrefix?.trim() || null,
       stats: computed.stats,
       items: computed.items,
+      baseCommit: commit,
     });
 
     eventBus.emit({ type: 'guide_saved', projectId: project.id, guide });
@@ -1396,13 +1511,14 @@ app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
 
   try {
     let graph: PyDepGraph;
-    const cached = db.getDepGraphCache(project.id);
+    const commit = resolveCurrentCommit(project);
+    const cached = db.getDepGraphCache(project.id, commit);
     if (cached) {
       graph = JSON.parse(cached.graphJson) as PyDepGraph;
     } else {
       sendSse({ type: 'step', stepType: 'ast_scan', state: 'ACTIVE' });
       graph = await extractPyDepGraph(project.rootPath, false);
-      db.putDepGraphCache(project.id, JSON.stringify(graph));
+      db.putDepGraphCache(project.id, commit, JSON.stringify(graph));
     }
     if (closed) return;
 
@@ -1556,7 +1672,8 @@ app.get('/api/projects/:id/diagrams', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
-  res.json({ diagrams: db.listDiagrams(project.id) });
+  const current = resolveCurrentCommit(project);
+  res.json({ diagrams: db.listDiagrams(project.id).map((d) => withDiagramVersion(project, current, d)) });
 });
 
 app.post('/api/projects/:id/diagrams/dep-graph', async (req, res) => {
@@ -1580,12 +1697,13 @@ app.post('/api/projects/:id/diagrams/dep-graph', async (req, res) => {
 
   try {
     let graph: PyDepGraph | null = null;
-    const cached = db.getDepGraphCache(project.id);
+    const commit = resolveCurrentCommit(project);
+    const cached = db.getDepGraphCache(project.id, commit);
     if (cached) {
       graph = JSON.parse(cached.graphJson) as PyDepGraph;
     } else {
       graph = await extractPyDepGraph(project.rootPath, false);
-      db.putDepGraphCache(project.id, JSON.stringify(graph));
+      db.putDepGraphCache(project.id, commit, JSON.stringify(graph));
     }
 
     let items: Array<{ filePath: string; layer: number; symbols?: Array<{ name: string; kind: 'class' | 'def'; line: number }> }>;
@@ -1627,6 +1745,7 @@ app.post('/api/projects/:id/diagrams/dep-graph', async (req, res) => {
       mermaidCode: built.mermaidCode,
       nodeLinks: built.nodeLinks,
       description,
+      baseCommit: commit,
     });
 
     eventBus.emit({ type: 'diagram_saved', projectId: project.id, diagram });
@@ -1675,13 +1794,14 @@ app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
 
   try {
     let graph: PyDepGraph;
-    const cached = db.getDepGraphCache(project.id);
+    const commit = resolveCurrentCommit(project);
+    const cached = db.getDepGraphCache(project.id, commit);
     if (cached) {
       graph = JSON.parse(cached.graphJson) as PyDepGraph;
     } else {
       sendSse({ type: 'step', stepType: 'ast_scan', state: 'ACTIVE' });
       graph = await extractPyDepGraph(project.rootPath, false);
-      db.putDepGraphCache(project.id, JSON.stringify(graph));
+      db.putDepGraphCache(project.id, commit, JSON.stringify(graph));
     }
     if (closed) return;
 

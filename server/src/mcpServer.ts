@@ -374,7 +374,7 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
       }
 
       let graph: PyDepGraph | null = null;
-      const cached = db.getDepGraphCache(project.id);
+      const cached = db.getDepGraphCache(project.id, project.pinnedCommit);
       if (cached) {
         try {
           graph = JSON.parse(cached.graphJson) as PyDepGraph;

@@ -24,11 +24,86 @@ import type {
   ReadingTrailEntry,
   StepStatus,
   TrailSource,
+  VersionInfo,
+  VersionStatus,
 } from './types.js';
 
 export function hashSnippet(snippet: string): string {
   const normalized = snippet.replace(/\r\n/g, '\n').trim();
   return createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+}
+
+export type { VersionInfo, VersionStatus };
+
+/** Current commit of a project: pinned baseline first, falling back to the live git HEAD. */
+export function currentCommit(
+  project: Pick<Project, 'pinnedCommit'>,
+  gitCommit?: string | null
+): string | null {
+  return project.pinnedCommit || gitCommit || null;
+}
+
+/** Commits may be stored short or full; treat prefix matches as equal. */
+export function sameCommit(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x.startsWith(y) || y.startsWith(x);
+}
+
+/** Explain cache key scoped by commit: commit:file:range:hash (+ prompt params). */
+export function explainCacheKey(input: {
+  projectId: string;
+  commit: string | null;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  extra?: unknown[];
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.projectId,
+        input.commit ?? '',
+        input.filePath,
+        input.startLine,
+        input.endLine,
+        createHash('sha256').update(input.snippet).digest('hex'),
+        ...(input.extra ?? []),
+      ])
+    )
+    .digest('hex');
+}
+
+/**
+ * Fine-grained staleness: content is only stale when the commit differs AND one of its
+ * related files changed between base..current. `getChangedFiles` returns null when the
+ * diff is unavailable, in which case a differing commit is conservatively treated as stale.
+ */
+export function computeVersionInfo(
+  baseCommit: string | null,
+  current: string | null,
+  relatedFiles: string[],
+  getChangedFiles: (base: string, current: string) => string[] | null
+): VersionInfo {
+  const info = (status: VersionStatus, changedFiles: string[] = []): VersionInfo => ({
+    baseCommit,
+    currentCommit: current,
+    status,
+    stale: status === 'stale',
+    changedFiles,
+  });
+  if (!baseCommit) return info('unknown');
+  if (!current || sameCommit(baseCommit, current)) return info('current');
+  const changed = getChangedFiles(baseCommit, current);
+  if (changed === null) return info('stale');
+  const related = new Set(relatedFiles.filter(Boolean));
+  if (related.size === 0) {
+    return changed.length ? info('stale', changed.slice(0, 50)) : info('unchanged');
+  }
+  const hit = changed.filter((f) => related.has(f));
+  return hit.length ? info('stale', hit.slice(0, 50)) : info('unchanged');
 }
 
 function nowIso(): string {
@@ -129,9 +204,11 @@ export class ReaderDatabase {
       );
 
       CREATE TABLE IF NOT EXISTS dep_graph_cache (
-        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        commit_sha TEXT NOT NULL DEFAULT '',
         graph_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, commit_sha)
       );
 
       CREATE TABLE IF NOT EXISTS file_guides (
@@ -237,6 +314,38 @@ export class ReaderDatabase {
     const ovCols = this.db.prepare('PRAGMA table_info(overlay_layers)').all() as Array<{ name: string }>;
     if (!ovCols.some((c) => c.name === 'remote_url')) {
       this.db.exec('ALTER TABLE overlay_layers ADD COLUMN remote_url TEXT');
+    }
+    // Commit scoping: every generated user asset records the commit it was based on
+    for (const table of ['reading_plans', 'qa_messages', 'file_guides', 'diagrams']) {
+      const tCols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!tCols.some((c) => c.name === 'base_commit')) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN base_commit TEXT`);
+      }
+    }
+    // dep_graph_cache: migrate legacy single-row-per-project table to (project_id, commit_sha)
+    const dgCols = this.db.prepare('PRAGMA table_info(dep_graph_cache)').all() as Array<{ name: string }>;
+    if (!dgCols.some((c) => c.name === 'commit_sha')) {
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(`
+          CREATE TABLE dep_graph_cache_v2 (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            commit_sha TEXT NOT NULL DEFAULT '',
+            graph_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, commit_sha)
+          );
+          INSERT INTO dep_graph_cache_v2 (project_id, commit_sha, graph_json, updated_at)
+            SELECT d.project_id, COALESCE(p.pinned_commit, ''), d.graph_json, d.updated_at
+            FROM dep_graph_cache d LEFT JOIN projects p ON p.id = d.project_id;
+          DROP TABLE dep_graph_cache;
+          ALTER TABLE dep_graph_cache_v2 RENAME TO dep_graph_cache;
+        `);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
     }
   }
 
@@ -462,6 +571,12 @@ export class ReaderDatabase {
     return { project, context: this.getReaderContext(project.id) };
   }
 
+  /** Resolves the base commit for a write: explicit value wins, else the project's pinned commit. */
+  private resolveBaseCommit(projectId: string, baseCommit: string | null | undefined): string | null {
+    if (baseCommit !== undefined) return baseCommit;
+    return this.getProject(projectId)?.pinnedCommit ?? null;
+  }
+
   // --- Reading Plans & Steps ---
 
   listReadingPlans(projectId: string): ReadingPlan[] {
@@ -489,6 +604,7 @@ export class ReaderDatabase {
       title: String(row.title),
       topic: String(row.topic),
       goal: String(row.goal),
+      baseCommit: row.base_commit ? String(row.base_commit) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       steps: stepRows.map(mapPlanStep),
@@ -501,6 +617,7 @@ export class ReaderDatabase {
     title: string;
     topic: string;
     goal: string;
+    baseCommit?: string | null;
     steps: Array<{
       filePath: string;
       symbolName?: string | null;
@@ -512,6 +629,7 @@ export class ReaderDatabase {
   }): ReadingPlan {
     const now = nowIso();
     const planId = input.planId || randomUUID();
+    const baseCommit = this.resolveBaseCommit(input.projectId, input.baseCommit);
 
     this.db.exec('BEGIN');
     try {
@@ -521,16 +639,16 @@ export class ReaderDatabase {
       if (existing) {
         this.db
           .prepare(
-            'UPDATE reading_plans SET title = ?, topic = ?, goal = ?, updated_at = ? WHERE id = ?'
+            'UPDATE reading_plans SET title = ?, topic = ?, goal = ?, base_commit = ?, updated_at = ? WHERE id = ?'
           )
-          .run(input.title, input.topic, input.goal, now, planId);
+          .run(input.title, input.topic, input.goal, baseCommit, now, planId);
         this.db.prepare('DELETE FROM plan_steps WHERE plan_id = ?').run(planId);
       } else {
         this.db
           .prepare(
-            'INSERT INTO reading_plans (id, project_id, title, topic, goal, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            'INSERT INTO reading_plans (id, project_id, title, topic, goal, base_commit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
           )
-          .run(planId, input.projectId, input.title, input.topic, input.goal, now, now);
+          .run(planId, input.projectId, input.title, input.topic, input.goal, baseCommit, now, now);
       }
 
       const insertStep = this.db.prepare(
@@ -696,14 +814,16 @@ export class ReaderDatabase {
     question: string;
     answerMd: string;
     promotedAnnotationId?: string | null;
+    baseCommit?: string | null;
   }): QaMessage {
     const id = randomUUID();
     const now = nowIso();
+    const baseCommit = this.resolveBaseCommit(input.projectId, input.baseCommit);
     this.db
       .prepare(
         `INSERT INTO qa_messages (
-           id, project_id, file_path, start_line, end_line, question, answer_md, promoted_annotation_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           id, project_id, file_path, start_line, end_line, question, answer_md, promoted_annotation_id, base_commit, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -714,6 +834,7 @@ export class ReaderDatabase {
         input.question,
         input.answerMd,
         input.promotedAnnotationId ?? null,
+        baseCommit,
         now
       );
     const row = this.db
@@ -731,21 +852,24 @@ export class ReaderDatabase {
 
   // --- Dep Graph Cache & File Guides ---
 
-  getDepGraphCache(projectId: string): { graphJson: string; updatedAt: string } | null {
+  getDepGraphCache(
+    projectId: string,
+    commit: string | null
+  ): { graphJson: string; updatedAt: string } | null {
     const row = this.db
-      .prepare('SELECT graph_json, updated_at FROM dep_graph_cache WHERE project_id = ?')
-      .get(projectId) as Record<string, unknown> | undefined;
+      .prepare('SELECT graph_json, updated_at FROM dep_graph_cache WHERE project_id = ? AND commit_sha = ?')
+      .get(projectId, commit ?? '') as Record<string, unknown> | undefined;
     if (!row) return null;
     return { graphJson: String(row.graph_json), updatedAt: String(row.updated_at) };
   }
 
-  putDepGraphCache(projectId: string, graphJson: string): void {
+  putDepGraphCache(projectId: string, commit: string | null, graphJson: string): void {
     this.db
       .prepare(
-        `INSERT INTO dep_graph_cache (project_id, graph_json, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(project_id) DO UPDATE SET graph_json = excluded.graph_json, updated_at = excluded.updated_at`
+        `INSERT INTO dep_graph_cache (project_id, commit_sha, graph_json, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id, commit_sha) DO UPDATE SET graph_json = excluded.graph_json, updated_at = excluded.updated_at`
       )
-      .run(projectId, graphJson, nowIso());
+      .run(projectId, commit ?? '', graphJson, nowIso());
   }
 
   listFileGuides(projectId: string): FileGuide[] {
@@ -778,6 +902,7 @@ export class ReaderDatabase {
       entryFile: row.entry_file ? String(row.entry_file) : null,
       scopePrefix: row.scope_prefix ? String(row.scope_prefix) : null,
       stats: JSON.parse(String(row.stats_json)) as FileGuide['stats'],
+      baseCommit: row.base_commit ? String(row.base_commit) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       items,
@@ -791,6 +916,7 @@ export class ReaderDatabase {
     entryFile?: string | null;
     scopePrefix?: string | null;
     matchByTitle?: boolean;
+    baseCommit?: string | null;
     stats: FileGuide['stats'];
     items: Array<{
       orderIndex: number;
@@ -843,19 +969,22 @@ export class ReaderDatabase {
     }
 
     const guideId = existing ? String(existing.id) : randomUUID();
+    const baseCommit = this.resolveBaseCommit(input.projectId, input.baseCommit);
 
     this.db.exec('BEGIN');
     try {
       if (existing) {
         this.db
-          .prepare('UPDATE file_guides SET title = ?, stats_json = ?, updated_at = ? WHERE id = ?')
-          .run(input.title, JSON.stringify(input.stats), now, guideId);
+          .prepare(
+            'UPDATE file_guides SET title = ?, stats_json = ?, base_commit = ?, updated_at = ? WHERE id = ?'
+          )
+          .run(input.title, JSON.stringify(input.stats), baseCommit, now, guideId);
         this.db.prepare('DELETE FROM file_guide_items WHERE guide_id = ?').run(guideId);
       } else {
         this.db
           .prepare(
-            `INSERT INTO file_guides (id, project_id, title, mode, entry_file, scope_prefix, stats_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO file_guides (id, project_id, title, mode, entry_file, scope_prefix, stats_json, base_commit, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             guideId,
@@ -865,6 +994,7 @@ export class ReaderDatabase {
             input.entryFile ?? null,
             input.scopePrefix ?? null,
             JSON.stringify(input.stats),
+            baseCommit,
             now,
             now
           );
@@ -980,6 +1110,7 @@ export class ReaderDatabase {
     mermaidCode: string;
     nodeLinks: Record<string, DiagramNodeLink>;
     description?: string;
+    baseCommit?: string | null;
   }): Diagram {
     const now = nowIso();
     const existing = input.id
@@ -991,20 +1122,21 @@ export class ReaderDatabase {
     const id = input.id || (existing ? String((existing as Record<string, unknown>).id) : randomUUID());
     const linksJson = JSON.stringify(input.nodeLinks ?? {});
     const desc = input.description ?? '';
+    const baseCommit = this.resolveBaseCommit(input.projectId, input.baseCommit);
 
     if (existing) {
       this.db
         .prepare(
           `UPDATE diagrams
-           SET title = ?, kind = ?, source_type = ?, mermaid_code = ?, node_links_json = ?, description = ?, updated_at = ?
+           SET title = ?, kind = ?, source_type = ?, mermaid_code = ?, node_links_json = ?, description = ?, base_commit = ?, updated_at = ?
            WHERE id = ?`
         )
-        .run(input.title, input.kind, input.sourceType, input.mermaidCode, linksJson, desc, now, id);
+        .run(input.title, input.kind, input.sourceType, input.mermaidCode, linksJson, desc, baseCommit, now, id);
     } else {
       this.db
         .prepare(
-          `INSERT INTO diagrams (id, project_id, title, kind, source_type, mermaid_code, node_links_json, description, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO diagrams (id, project_id, title, kind, source_type, mermaid_code, node_links_json, description, base_commit, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -1015,6 +1147,7 @@ export class ReaderDatabase {
           input.mermaidCode,
           linksJson,
           desc,
+          baseCommit,
           now,
           now
         );
@@ -1320,6 +1453,7 @@ function mapQaMessage(row: Record<string, unknown>): QaMessage {
     question: String(row.question),
     answerMd: String(row.answer_md),
     promotedAnnotationId: row.promoted_annotation_id ? String(row.promoted_annotation_id) : null,
+    baseCommit: row.base_commit ? String(row.base_commit) : null,
     createdAt: String(row.created_at),
   };
 }
@@ -1354,6 +1488,7 @@ function mapDiagram(row: Record<string, unknown>): Diagram {
     mermaidCode: String(row.mermaid_code),
     nodeLinks: JSON.parse(String(row.node_links_json)) as Record<string, DiagramNodeLink>,
     description: String(row.description ?? ''),
+    baseCommit: row.base_commit ? String(row.base_commit) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

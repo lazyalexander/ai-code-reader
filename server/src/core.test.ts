@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildTreeEntriesFromPaths, parseGitHubOwnerRepo } from './githubReader.js';
-import { hashSnippet, ReaderDatabase } from './db.js';
-import { commitExists, getGitHeadInfo, listAllFiles, normalizeRemoteUrl, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
+import { DatabaseSync } from 'node:sqlite';
+import { computeVersionInfo, explainCacheKey, hashSnippet, ReaderDatabase, sameCommit } from './db.js';
+import { commitExists, getGitHeadInfo, gitChangedFiles, listAllFiles, normalizeRemoteUrl, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
 import type { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
@@ -342,6 +343,103 @@ describe('githubReader & cache', () => {
       assert.equal(db.getCachedGitHubFile('o/r@abc:a.py'), 'print(1)');
       db.setCachedGitHubTree('o/r@abc', ['a.py', 'b.py']);
       assert.deepEqual(db.getCachedGitHubTree('o/r@abc'), ['a.py', 'b.py']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('commit scoping & staleness', () => {
+  it('migrates legacy tables idempotently (base_commit columns, per-commit dep graph cache)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-mig-'));
+    try {
+      const dbPath = path.join(tmpDir, 'study.db');
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+          agy_conversation_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE qa_messages (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, file_path TEXT, start_line INTEGER,
+          end_line INTEGER, question TEXT NOT NULL, answer_md TEXT NOT NULL, promoted_annotation_id TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE dep_graph_cache (project_id TEXT PRIMARY KEY, graph_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO projects VALUES ('p1', 'demo', '/tmp/demo-legacy', NULL, '2026-01-01', '2026-01-01');
+        INSERT INTO qa_messages VALUES ('q1', 'p1', 'a.py', 1, 2, 'old?', 'old answer', NULL, '2026-01-01');
+        INSERT INTO dep_graph_cache VALUES ('p1', '{"legacy":true}', '2026-01-01');
+      `);
+      legacy.close();
+
+      const db1 = new ReaderDatabase(dbPath);
+      db1.close();
+      const db = new ReaderDatabase(dbPath); // second open must be a no-op
+      const qa = db.listQaMessages('p1');
+      assert.equal(qa.length, 1);
+      assert.equal(qa[0].baseCommit, null);
+      assert.equal(db.getDepGraphCache('p1', null)?.graphJson, '{"legacy":true}');
+
+      db.setProjectPinnedCommit('p1', 'aaaa111');
+      db.putDepGraphCache('p1', 'aaaa111', '{"v":1}');
+      db.putDepGraphCache('p1', 'bbbb222', '{"v":2}');
+      assert.equal(db.getDepGraphCache('p1', 'aaaa111')?.graphJson, '{"v":1}');
+      assert.equal(db.getDepGraphCache('p1', 'bbbb222')?.graphJson, '{"v":2}');
+
+      const added = db.addQaMessage({ projectId: 'p1', question: 'q', answerMd: 'a' });
+      assert.equal(added.baseCommit, 'aaaa111', 'defaults to pinned commit');
+      const plan = db.saveReadingPlan({
+        projectId: 'p1', title: 't', topic: 't', goal: 'g', baseCommit: 'bbbb222',
+        steps: [{ filePath: 'a.py', reason: 'r' }],
+      });
+      assert.equal(plan.baseCommit, 'bbbb222');
+      const diagram = db.saveDiagram({
+        projectId: 'p1', title: 'd', kind: 'flowchart', sourceType: 'ai_generated',
+        mermaidCode: 'graph TD', nodeLinks: {},
+      });
+      assert.equal(diagram.baseCommit, 'aaaa111');
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('scopes explain cache keys by commit', () => {
+    const base = { projectId: 'p', filePath: 'a.py', startLine: 1, endLine: 3, snippet: 'x = 1', extra: ['explain'] };
+    const k1 = explainCacheKey({ ...base, commit: 'abc1234' });
+    const k2 = explainCacheKey({ ...base, commit: 'def5678' });
+    assert.notEqual(k1, k2);
+    assert.equal(k1, explainCacheKey({ ...base, commit: 'abc1234' }));
+    assert.equal(sameCommit('abc1234', 'abc1234ffff'), true);
+    assert.equal(sameCommit('abc1234', null), false);
+  });
+
+  it('marks content stale only when related files changed between commits', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-stale-'));
+    try {
+      execFileSync('git', ['init'], { cwd: tmpDir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir });
+      fs.writeFileSync(path.join(tmpDir, 'a.py'), 'a = 1\n');
+      fs.writeFileSync(path.join(tmpDir, 'b.py'), 'b = 1\n');
+      execFileSync('git', ['add', '.'], { cwd: tmpDir });
+      execFileSync('git', ['commit', '-m', 'c1'], { cwd: tmpDir });
+      const c1 = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.join(tmpDir, 'b.py'), 'b = 2\n');
+      execFileSync('git', ['commit', '-am', 'c2'], { cwd: tmpDir });
+      const c2 = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim();
+
+      const diff = (b: string, c: string) => gitChangedFiles(tmpDir, b, c);
+      assert.deepEqual(diff(c1, c2), ['b.py']);
+
+      const untouched = computeVersionInfo(c1, c2, ['a.py'], diff);
+      assert.equal(untouched.status, 'unchanged');
+      assert.equal(untouched.stale, false);
+
+      const touched = computeVersionInfo(c1, c2, ['a.py', 'b.py'], diff);
+      assert.equal(touched.status, 'stale');
+      assert.deepEqual(touched.changedFiles, ['b.py']);
+
+      assert.equal(computeVersionInfo(c2, c2, ['b.py'], diff).status, 'current');
+      assert.equal(computeVersionInfo(null, c2, ['b.py'], diff).status, 'unknown');
+      // Diff unavailable (e.g. commit missing locally, compare API down) => commit-differs means stale
+      assert.equal(computeVersionInfo('deadbee', c2, ['a.py'], () => null).status, 'stale');
+      assert.equal(gitChangedFiles(tmpDir, 'deadbee', c2), null);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

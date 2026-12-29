@@ -122,6 +122,32 @@ export function fetchGitHubRawFile(
   ]);
 }
 
+/** Files changed between two commits via the GitHub compare API. */
+export function fetchGitHubCompareFiles(
+  owner: string,
+  repo: string,
+  base: string,
+  head: string
+): string[] {
+  const raw = ghApiText([
+    'api',
+    `repos/${owner}/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`,
+  ]);
+  const parsed = JSON.parse(raw) as {
+    files?: Array<{ filename?: string; previous_filename?: string }>;
+  };
+  // The compare API caps the file list at 300 entries; a truncated list can't prove "unchanged"
+  if ((parsed.files?.length ?? 0) >= 300) {
+    throw new Error('GitHub compare file list truncated');
+  }
+  const out = new Set<string>();
+  for (const f of parsed.files ?? []) {
+    if (f.filename) out.add(f.filename);
+    if (f.previous_filename) out.add(f.previous_filename);
+  }
+  return [...out];
+}
+
 export function buildTreeEntriesFromPaths(allPaths: string[], dir = ''): TreeEntry[] {
   const prefix = dir.replace(/^\/+|\/+$/g, '');
   const prefixSlash = prefix ? `${prefix}/` : '';
