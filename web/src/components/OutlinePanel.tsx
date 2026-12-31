@@ -12,14 +12,14 @@ interface OutlinePanelProps {
 function kindBadge(kind: string): { label: string; color: string } {
   switch (kind) {
     case 'class':
-      return { label: 'C', color: '#d29922' };
+      return { label: 'C', color: 'var(--amber)' };
     case 'method':
     case 'constructor':
-      return { label: 'M', color: '#bc8cff' };
+      return { label: 'M', color: 'var(--purple)' };
     case 'function':
-      return { label: 'F', color: '#58a6ff' };
+      return { label: 'F', color: 'var(--accent)' };
     default:
-      return { label: 'V', color: '#8b949e' };
+      return { label: 'V', color: 'var(--text-muted)' };
   }
 }
 

@@ -7,6 +7,7 @@ import {
   Clock,
   Compass,
   FolderArchive,
+  FolderOpen,
   GitCommitHorizontal,
   HelpCircle,
   MessageSquarePlus,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api';
+import { isTauriDesktop, revealInFinder } from '../desktop';
 import type {
   Annotation,
   AttachmentMode,
@@ -258,7 +260,7 @@ export function ProjectOverview({
           </div>
           <div className="overview-stat-card">
             <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>行内注释与笔记</span>
-            <span style={{ fontSize: 22, fontWeight: 700, color: '#6ee7b7', fontFamily: 'var(--font-mono)' }}>
+            <span style={{ fontSize: 22, fontWeight: 700, color: 'var(--green)', fontFamily: 'var(--font-mono)' }}>
               {annotations.length}
             </span>
             <span style={{ fontSize: 11, color: staleAnns.length > 0 ? 'var(--amber)' : 'var(--text-muted)' }}>
@@ -600,7 +602,7 @@ export function ProjectOverview({
           <div className="overview-section">
             <div className="overview-section-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <BookmarkCheck size={14} color="#6ee7b7" />
+                <BookmarkCheck size={14} color="var(--green)" />
                 最近沉淀的笔记 ({recentAnns.length})
               </span>
             </div>
@@ -702,8 +704,21 @@ export function ProjectOverview({
                 )}
               </div>
             </div>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-              附件目录：{attachmentInfo.attachmentDir}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+                附件目录：{attachmentInfo.attachmentDir}
+              </span>
+              {isTauriDesktop() && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() => void revealInFinder(attachmentInfo.attachmentDir)}
+                >
+                  <FolderOpen size={11} />
+                  在 Finder 中打开
+                </button>
+              )}
             </div>
             {attachmentInfo.files.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>

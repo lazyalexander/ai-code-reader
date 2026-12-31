@@ -1,0 +1,42 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const serverDir = path.dirname(fileURLToPath(import.meta.url));
+const bundleDir = path.join(serverDir, 'bundle');
+const esbuildBin = path.join(serverDir, 'node_modules/.bin/esbuild');
+
+fs.rmSync(bundleDir, { recursive: true, force: true });
+fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true });
+
+execFileSync(
+  esbuildBin,
+  [
+    path.join(serverDir, 'src/index.ts'),
+    '--bundle',
+    '--platform=node',
+    '--format=esm',
+    `--outfile=${path.join(bundleDir, 'server.mjs')}`,
+    '--external:node:*',
+    '--banner:js=import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
+  ],
+  { stdio: 'inherit' }
+);
+
+fs.copyFileSync(
+  path.join(serverDir, 'scripts/py_dep_graph.py'),
+  path.join(bundleDir, 'scripts/py_dep_graph.py')
+);
+
+const pyrightSrc = path.join(serverDir, 'node_modules/pyright');
+const pyrightDest = path.join(bundleDir, 'pyright');
+if (fs.existsSync(pyrightSrc)) {
+  fs.cpSync(pyrightSrc, pyrightDest, {
+    recursive: true,
+    dereference: true,
+    filter: (src) => !src.endsWith('.map'),
+  });
+}
+
+console.log(`[build-bundle] Ready at ${bundleDir}`);

@@ -334,7 +334,7 @@ export function ExplainPopover({
       >
         <div className="explain-popover-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <PencilLine size={14} color="#6ee7b7" />
+            <PencilLine size={14} color="var(--green)" />
             <span
               style={{
                 fontFamily: 'var(--font-mono)',

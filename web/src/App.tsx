@@ -1,5 +1,4 @@
 import {
-  BookOpen,
   Compass,
   ExternalLink,
   FolderGit2,
@@ -9,11 +8,13 @@ import {
   ListTree,
   Lock,
   LockOpen,
+  Moon,
   PanelLeft,
   PanelRight,
   Plus,
   RefreshCw,
   Search as SearchIcon,
+  Sun,
   Trash2,
   WifiOff,
   X,
@@ -24,6 +25,7 @@ import { CodeViewer, type CodeSelection, type FocusTarget } from './components/C
 import { CurriculumPanel, type AskQuestionPayload } from './components/CurriculumPanel';
 import { DiagramPanel } from './components/DiagramPanel';
 import { FileTree } from './components/FileTree';
+import { GlossLogo } from './components/GlossLogo';
 import { OutlinePanel } from './components/OutlinePanel';
 import { ProjectOverview } from './components/ProjectOverview';
 import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
@@ -31,6 +33,13 @@ import { QuickOpenModal } from './components/QuickOpenModal';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import {
+  apiUrl,
+  isTauriDesktop,
+  listenDesktopMenuEvents,
+  openDesktopWindow,
+  pickDesktopDirectory,
+} from './desktop';
 import {
   buildWindowUrlSearch,
   filterEnabledOverlayAnnotations,
@@ -208,6 +217,23 @@ export function App() {
       }
     }
   }, []);
+
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      return window.localStorage.getItem('gloss.theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem('gloss.theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   const [liveConnected, setLiveConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -575,8 +601,8 @@ export function App() {
     const shortFile = activeFile ? activeFile.split('/').pop() : null;
     document.title =
       shortFile && !showOverview
-        ? `${shortFile} · ${activeProject.name} — AI Code Reader`
-        : `${activeProject.name} — AI Code Reader`;
+        ? `${shortFile} · ${activeProject.name} — Gloss`
+        : `${activeProject.name} — Gloss`;
   }, [
     activeProject,
     activeFile,
@@ -591,7 +617,7 @@ export function App() {
   // Live SSE sync for MCP & REST changes
   useEffect(() => {
     if (!activeProject) return;
-    const es = new EventSource(`/api/events?projectId=${encodeURIComponent(activeProject.id)}`);
+    const es = new EventSource(apiUrl(`/api/events?projectId=${encodeURIComponent(activeProject.id)}`));
 
     es.onopen = () => setLiveConnected(true);
     es.onerror = () => setLiveConnected(false);
@@ -757,39 +783,68 @@ export function App() {
     }
   };
 
-  const handleOpenInNewWindow = async (opts: {
-    projectId?: string | null;
-    rootPath?: string;
-    filePath?: string | null;
-    line?: number;
-    commit?: string | null;
-  }) => {
-    if (opts.projectId) {
-      const qs = buildWindowUrlSearch({
-        projectId: opts.projectId,
-        filePath: opts.filePath ?? undefined,
-        line: opts.line,
-        commit: opts.commit ?? undefined,
-      });
-      window.open(`${window.location.pathname}${qs}`, '_blank');
-      return;
-    }
-    if (!opts.rootPath) return;
-    const win = window.open('about:blank', '_blank');
-    try {
-      const bundle = await api.openProject(opts.rootPath);
-      const list = await api.listProjects();
-      setProjects(list.projects);
-      void refreshWorkspaceRepos();
-      const qs = buildWindowUrlSearch({ projectId: bundle.project.id });
-      const targetUrl = `${window.location.pathname}${qs}`;
-      if (win) win.location.replace(targetUrl);
-      else window.open(targetUrl, '_blank');
-    } catch (err) {
-      win?.close();
-      setErrorBanner((err as Error).message);
-    }
-  };
+  const handleOpenInNewWindow = useCallback(
+    async (opts: {
+      projectId?: string | null;
+      rootPath?: string;
+      filePath?: string | null;
+      line?: number;
+      commit?: string | null;
+    }) => {
+      if (opts.projectId) {
+        const qs = buildWindowUrlSearch({
+          projectId: opts.projectId,
+          filePath: opts.filePath ?? undefined,
+          line: opts.line,
+          commit: opts.commit ?? undefined,
+        });
+        await openDesktopWindow(qs);
+        return;
+      }
+      if (!opts.rootPath) return;
+      const win = isTauriDesktop() ? null : window.open('about:blank', '_blank');
+      try {
+        const bundle = await api.openProject(opts.rootPath);
+        const list = await api.listProjects();
+        setProjects(list.projects);
+        void refreshWorkspaceRepos();
+        const qs = buildWindowUrlSearch({ projectId: bundle.project.id });
+        if (isTauriDesktop()) {
+          await openDesktopWindow(qs);
+        } else {
+          const targetUrl = `${window.location.pathname}${qs}`;
+          if (win) win.location.replace(targetUrl);
+          else window.open(targetUrl, '_blank');
+        }
+      } catch (err) {
+        win?.close();
+        setErrorBanner((err as Error).message);
+      }
+    },
+    [refreshWorkspaceRepos]
+  );
+
+  // Desktop menu bar events (Cmd+N new window, Cmd+O open repository)
+  useEffect(() => {
+    let cleanup = () => {};
+    void listenDesktopMenuEvents({
+      onNewWindow: () => {
+        void handleOpenInNewWindow({
+          projectId: activeProject?.id,
+          filePath: showOverview ? null : activeFile,
+          line: focusTarget?.line,
+          commit: showOverview ? null : viewCommit,
+        });
+      },
+      onOpenRepo: () => {
+        setShowRepoPopover(true);
+        void refreshWorkspaceRepos();
+      },
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => cleanup();
+  }, [activeProject?.id, activeFile, focusTarget?.line, viewCommit, showOverview, handleOpenInNewWindow, refreshWorkspaceRepos]);
 
   const handleGeneratePlan = async (topicPrompt: string) => {
     if (!activeProject) return;
@@ -1757,10 +1812,8 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
-            <span className="brand-icon">
-              <BookOpen size={14} color="#93c5fd" />
-            </span>
-            <span>AI Code Reader</span>
+            <GlossLogo size={20} />
+            <span>Gloss</span>
           </div>
 
           <div className="divider-v" />
@@ -1925,6 +1978,18 @@ export function App() {
           >
             <Keyboard size={15} />
           </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+            title={
+              theme === 'dark'
+                ? '切换到白天模式 · Parchment Light'
+                : '切换到夜间模式 · Tokyo Slate'
+            }
+          >
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
 
           <span className={`badge ${liveConnected ? 'badge-ok' : ''}`}>
             {liveConnected ? <span className="live-dot" /> : <WifiOff size={12} />}
@@ -1949,6 +2014,23 @@ export function App() {
                 onChange={(e) => setRepoPathInput(e.target.value)}
                 placeholder="输入本地仓库路径，或 GitHub 地址 (如 owner/repo)"
               />
+              {isTauriDesktop() && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="通过系统目录选择器打开仓库"
+                  onClick={() =>
+                    void pickDesktopDirectory('选择本地代码仓库').then((dir) => {
+                      if (dir) {
+                        setRepoPathInput(dir);
+                        void openRepoByPath(dir);
+                      }
+                    })
+                  }
+                >
+                  浏览...
+                </button>
+              )}
               <button className="btn btn-primary" type="submit">
                 打开
               </button>
@@ -2094,6 +2176,26 @@ export function App() {
                   onChange={(e) => setNewRootInput(e.target.value)}
                   placeholder="添加根目录路径，如 /Users/zhuzhuri/Projects"
                 />
+                {isTauriDesktop() && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11.5, padding: '4px 8px' }}
+                    onClick={() =>
+                      void pickDesktopDirectory('选择工作区项目根目录').then(async (dir) => {
+                        if (dir) {
+                          const res = await api.updateSettings({
+                            workspaceRoots: [...workspaceRoots, dir],
+                          });
+                          setWorkspaceRoots(res.settings.workspaceRoots);
+                          await refreshWorkspaceRepos();
+                        }
+                      })
+                    }
+                  >
+                    浏览...
+                  </button>
+                )}
                 <button className="btn" type="submit" style={{ fontSize: 11.5, padding: '4px 9px' }}>
                   <Plus size={12} />
                   添加
@@ -2220,6 +2322,7 @@ export function App() {
             <div style={{ flex: 1, minHeight: 0 }}>
               <CodeViewer
                 projectId={activeProject.id}
+                theme={theme}
                 filePath={activeFile}
                 openFiles={openFiles}
                 content={fileContent}
@@ -2349,6 +2452,7 @@ export function App() {
                       diagrams={diagrams}
                       fileGuides={fileGuides}
                       activeFile={activeFile}
+                      theme={theme}
                       generating={generatingDiagram}
                       genStatus={diagramStatus}
                       onCreateDepGraph={(o) => void handleCreateDepGraph(o)}
@@ -2402,11 +2506,9 @@ export function App() {
         </main>
       ) : (
         <div className="empty-state" style={{ flex: 1 }}>
-          <div className="brand-icon" style={{ width: 52, height: 52, borderRadius: 14 }}>
-            <BookOpen size={26} color="#60a5fa" />
-          </div>
+          <GlossLogo size={52} />
           <div style={{ fontSize: 17, fontWeight: 650, color: 'var(--text)' }}>
-            欢迎使用 AI Code Reader
+            欢迎使用 Gloss
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
             输入本地代码仓库路径，开始只读源码伴读、Pyright 定义跳转、行内虚拟注释与 Mermaid 可视化。

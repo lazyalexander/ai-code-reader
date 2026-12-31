@@ -69,7 +69,7 @@ const lspManager = new LspManager();
 const ALLOWED_ORIGINS = new Set(
   (
     process.env.ALLOWED_ORIGINS ||
-    `http://localhost:5173,http://127.0.0.1:5173,http://localhost:${PORT},http://127.0.0.1:${PORT}`
+    `http://localhost:5173,http://127.0.0.1:5173,http://localhost:${PORT},http://127.0.0.1:${PORT},tauri://localhost,http://tauri.localhost,https://tauri.localhost`
   )
     .split(',')
     .map((s) => s.trim())

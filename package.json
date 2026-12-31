@@ -7,8 +7,14 @@
     "dev": "node dev.mjs",
     "dev:server": "npm --prefix server run dev",
     "dev:web": "npm --prefix web run dev",
-    "build": "npm --prefix server run build && npm --prefix web run build",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build",
+    "tauri": "tauri",
+    "build": "npm --prefix server run build && npm --prefix server run build:bundle && npm --prefix web run build",
     "typecheck": "npm --prefix server run typecheck && npm --prefix web run typecheck",
     "test": "npm --prefix server test && server/node_modules/.bin/tsx --test web/src/helpers.test.ts"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
   }
 }

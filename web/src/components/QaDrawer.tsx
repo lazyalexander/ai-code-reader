@@ -382,7 +382,7 @@ export function QaDrawer({
                     {qa.startLine ? `:${qa.startLine}-${qa.endLine ?? qa.startLine}` : ''}
                   </button>
                 )}
-                <div className="markdown-body" style={{ color: '#c9d1d9' }}>
+                <div className="markdown-body" style={{ color: 'var(--text-secondary)' }}>
                   <MarkdownJumpContext.Provider
                     value={{
                       qaId: qa.id,
@@ -633,10 +633,10 @@ export function QaDrawer({
                 ? '笔记'
                 : 'AI';
               const badgeStyle = isOverlay
-                ? { background: 'rgba(167, 139, 250, 0.2)', color: '#ddd6fe' }
+                ? { background: 'var(--accent-soft)', color: 'var(--accent-indigo)' }
                 : ann.sourceType === 'user_note'
-                ? { background: 'rgba(52, 211, 153, 0.2)', color: '#6ee7b7' }
-                : { background: 'rgba(88, 166, 255, 0.2)', color: '#79c0ff' };
+                ? { background: 'var(--green-soft)', color: 'var(--green)' }
+                : { background: 'var(--accent-soft)', color: 'var(--accent)' };
 
               return (
                 <div

@@ -1,3 +1,4 @@
+import { apiUrl } from './desktop';
 import { consumeSseReadable } from './helpers';
 import type {
   AgyStreamEvent,
@@ -29,7 +30,7 @@ import type {
 } from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(apiUrl(url), init);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `HTTP ${res.status}`);
@@ -43,7 +44,7 @@ async function readSsePost<T>(
   onEvent: (ev: T) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -218,7 +219,7 @@ export const api = {
     | { ok: true; overlay: AnnotationOverlayFile; sidecarPath: string }
     | { ok: false; code: 'UNPUBLISHED_LOCAL_CHANGES'; error: string; gitInfo: GitHeadInfo }
   > {
-    const res = await fetch(`/api/projects/${projectId}/overlays/export`, {
+    const res = await fetch(apiUrl(`/api/projects/${projectId}/overlays/export`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
@@ -269,7 +270,7 @@ export const api = {
   },
 
   async exportPlanMarkdown(planId: string): Promise<string> {
-    const res = await fetch(`/api/plans/${planId}/export`);
+    const res = await fetch(apiUrl(`/api/plans/${planId}/export`));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
   },

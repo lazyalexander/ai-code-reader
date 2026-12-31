@@ -49,11 +49,16 @@ const LSP_SYMBOL_KIND: Record<number, string> = {
 
 function findPyrightBin(): string {
   if (process.env.PYRIGHT_BIN) return process.env.PYRIGHT_BIN;
-  const localBin = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    '../node_modules/.bin/pyright-langserver'
-  );
-  if (fs.existsSync(localBin)) return localBin;
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(baseDir, 'pyright/langserver.index.js'),
+    path.resolve(baseDir, '../pyright/langserver.index.js'),
+    path.resolve(baseDir, '../node_modules/pyright/langserver.index.js'),
+    path.resolve(baseDir, '../node_modules/.bin/pyright-langserver'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
   return 'pyright-langserver';
 }
 

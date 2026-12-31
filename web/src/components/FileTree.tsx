@@ -90,15 +90,15 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
               <>
                 {isOpen ? <ChevronDown size={14} style={{ flexShrink: 0 }} /> : <ChevronRight size={14} style={{ flexShrink: 0 }} />}
                 {isOpen ? (
-                  <FolderOpen size={14} color="#58a6ff" style={{ flexShrink: 0 }} />
+                  <FolderOpen size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
                 ) : (
-                  <Folder size={14} color="#8b949e" style={{ flexShrink: 0 }} />
+                  <Folder size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                 )}
               </>
             ) : (
               <>
                 <span style={{ width: 14, flexShrink: 0 }} />
-                <FileCode2 size={14} color={isActive ? '#58a6ff' : '#8b949e'} style={{ flexShrink: 0 }} />
+                <FileCode2 size={14} color={isActive ? 'var(--accent)' : 'var(--text-muted)'} style={{ flexShrink: 0 }} />
               </>
             )}
             {!isDir && badge && badge.state !== 'unread' && (

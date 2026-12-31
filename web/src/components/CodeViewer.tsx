@@ -28,6 +28,7 @@ import { api } from '../api';
 import { isEditableTarget } from '../helpers';
 import type { Annotation, LspLocation, ReadingTrailEntry } from '../types';
 import { ExplainPopover } from './ExplainPopover';
+import { GlossLogo } from './GlossLogo';
 import { TrailPopover } from './TrailPopover';
 
 (self as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
@@ -40,36 +41,69 @@ import { TrailPopover } from './TrailPopover';
 
 loader.config({ monaco });
 
-monaco.editor.defineTheme('codereader-obsidian', {
+monaco.editor.defineTheme('gloss-tokyo-slate', {
   base: 'vs-dark',
   inherit: true,
   rules: [
-    { token: 'comment', foreground: '64748b', fontStyle: 'italic' },
-    { token: 'keyword', foreground: 'c084fc' },
-    { token: 'string', foreground: '86efac' },
-    { token: 'number', foreground: 'fbbf24' },
-    { token: 'type', foreground: '67e8f9' },
-    { token: 'identifier', foreground: 'e2e8f0' },
-    { token: 'delimiter', foreground: '94a3b8' },
+    { token: 'comment', foreground: '687294', fontStyle: 'italic' },
+    { token: 'keyword', foreground: 'bb9af7' },
+    { token: 'string', foreground: '9ece6a' },
+    { token: 'number', foreground: 'e0af68' },
+    { token: 'type', foreground: '73daca' },
+    { token: 'identifier', foreground: 'e2e8f5' },
+    { token: 'delimiter', foreground: '89ddff' },
   ],
   colors: {
-    'editor.background': '#090c12',
-    'editor.foreground': '#e2e8f0',
-    'editorGutter.background': '#0b0f17',
-    'editorLineNumber.foreground': '#475569',
-    'editorLineNumber.activeForeground': '#93c5fd',
-    'editor.lineHighlightBackground': '#111827',
-    'editor.lineHighlightBorder': '#1e293b',
-    'editor.selectionBackground': '#2563eb44',
-    'editor.inactiveSelectionBackground': '#2563eb26',
-    'editorCursor.foreground': '#60a5fa',
-    'editorIndentGuide.background1': '#1e293b',
-    'editorIndentGuide.activeBackground1': '#3b82f688',
-    'editorWidget.background': '#121823',
-    'editorWidget.border': '#334155',
-    'editorHoverWidget.background': '#121823',
-    'editorHoverWidget.border': '#3b82f655',
-    'minimap.background': '#090c12',
+    'editor.background': '#0f111a',
+    'editor.foreground': '#e2e8f5',
+    'editorGutter.background': '#111420',
+    'editorLineNumber.foreground': '#515a75',
+    'editorLineNumber.activeForeground': '#7aa2f7',
+    'editor.lineHighlightBackground': '#171b29',
+    'editor.lineHighlightBorder': '#24293d',
+    'editor.selectionBackground': '#7aa2f73b',
+    'editor.inactiveSelectionBackground': '#7aa2f722',
+    'editorCursor.foreground': '#7aa2f7',
+    'editorIndentGuide.background1': '#1f2437',
+    'editorIndentGuide.activeBackground1': '#7aa2f777',
+    'editorWidget.background': '#151824',
+    'editorWidget.border': '#333c59',
+    'editorHoverWidget.background': '#151824',
+    'editorHoverWidget.border': '#7aa2f766',
+    'minimap.background': '#0f111a',
+  },
+});
+
+monaco.editor.defineTheme('gloss-parchment-light', {
+  base: 'vs',
+  inherit: true,
+  rules: [
+    { token: 'comment', foreground: '7a7f8e', fontStyle: 'italic' },
+    { token: 'keyword', foreground: '7c3aed' },
+    { token: 'string', foreground: '15803d' },
+    { token: 'number', foreground: 'b45309' },
+    { token: 'type', foreground: '0f766e' },
+    { token: 'identifier', foreground: '1e2028' },
+    { token: 'delimiter', foreground: '4b5563' },
+  ],
+  colors: {
+    'editor.background': '#f4f1ea',
+    'editor.foreground': '#1e2028',
+    'editorGutter.background': '#efeae0',
+    'editorLineNumber.foreground': '#9498a6',
+    'editorLineNumber.activeForeground': '#2e6be6',
+    'editor.lineHighlightBackground': '#eae4d7',
+    'editor.lineHighlightBorder': '#dcd4c3',
+    'editor.selectionBackground': '#2e6be62e',
+    'editor.inactiveSelectionBackground': '#2e6be61a',
+    'editorCursor.foreground': '#2e6be6',
+    'editorIndentGuide.background1': '#e2dccd',
+    'editorIndentGuide.activeBackground1': '#2e6be666',
+    'editorWidget.background': '#fbf9f4',
+    'editorWidget.border': '#cfc8b8',
+    'editorHoverWidget.background': '#fbf9f4',
+    'editorHoverWidget.border': '#2e6be655',
+    'minimap.background': '#f4f1ea',
   },
 });
 
@@ -102,6 +136,7 @@ interface CodeViewerProps {
   customModels: string[];
   onAddCustomModel: (model: string) => void;
   showOverview?: boolean;
+  theme?: 'dark' | 'light';
   overviewSlot?: ReactNode;
   onOpenOverview?: () => void;
   viewCommit?: string | null;
@@ -195,6 +230,7 @@ export function CodeViewer({
   customModels,
   onAddCustomModel,
   showOverview = false,
+  theme = 'dark',
   overviewSlot,
   onOpenOverview,
   viewCommit,
@@ -727,11 +763,11 @@ export function CodeViewer({
         const card = document.createElement('div');
         card.className = 'codereader-note-card';
         if (ann.readonly || ann.layerId) {
-          card.style.borderLeftColor = '#a78bfa';
-          card.style.borderColor = 'rgba(167, 139, 250, 0.34)';
+          card.style.borderLeftColor = 'var(--accent-indigo)';
+          card.style.borderColor = 'var(--border-strong)';
         } else if (ann.sourceType === 'user_note') {
-          card.style.borderLeftColor = '#34d399';
-          card.style.borderColor = 'rgba(52, 211, 153, 0.32)';
+          card.style.borderLeftColor = 'var(--green)';
+          card.style.borderColor = 'var(--green-soft)';
         }
 
         const header = document.createElement('div');
@@ -758,20 +794,20 @@ export function CodeViewer({
         badge.style.padding = '1px 5px';
         badge.style.borderRadius = '4px';
         if (ann.layerId) {
-          badge.style.background = 'rgba(167, 139, 250, 0.2)';
-          badge.style.color = '#ddd6fe';
+          badge.style.background = 'var(--accent-soft)';
+          badge.style.color = 'var(--accent-indigo)';
         } else if (ann.sourceType === 'user_note') {
-          badge.style.background = 'rgba(52, 211, 153, 0.2)';
-          badge.style.color = '#6ee7b7';
+          badge.style.background = 'var(--green-soft)';
+          badge.style.color = 'var(--green)';
         } else {
-          badge.style.background = 'rgba(88, 166, 255, 0.2)';
-          badge.style.color = '#79c0ff';
+          badge.style.background = 'var(--accent-soft)';
+          badge.style.color = 'var(--accent)';
         }
         badge.style.fontWeight = '600';
 
         const titleEl = document.createElement('strong');
         titleEl.textContent = `${ann.title} (L${ann.startLine}-${ann.endLine})`;
-        titleEl.style.color = '#e6edf3';
+        titleEl.style.color = 'var(--text)';
         titleEl.style.fontSize = '12px';
 
         left.appendChild(badge);
@@ -807,9 +843,9 @@ export function CodeViewer({
           toggleBtn.type = 'button';
           toggleBtn.textContent = isCollapsed ? '展开' : '收起';
           toggleBtn.style.background = 'transparent';
-          toggleBtn.style.border = '1px solid #30363d';
+          toggleBtn.style.border = '1px solid var(--border-strong)';
           toggleBtn.style.borderRadius = '4px';
-          toggleBtn.style.color = '#8b949e';
+          toggleBtn.style.color = 'var(--text-muted)';
           toggleBtn.style.fontSize = '11px';
           toggleBtn.style.padding = '1px 6px';
           toggleBtn.style.cursor = 'pointer';
@@ -823,9 +859,9 @@ export function CodeViewer({
           editBtn.type = 'button';
           editBtn.textContent = '编辑';
           editBtn.style.background = 'transparent';
-          editBtn.style.border = '1px solid #30363d';
+          editBtn.style.border = '1px solid var(--border-strong)';
           editBtn.style.borderRadius = '4px';
-          editBtn.style.color = '#93c5fd';
+          editBtn.style.color = 'var(--accent)';
           editBtn.style.fontSize = '11px';
           editBtn.style.padding = '1px 6px';
           editBtn.style.cursor = 'pointer';
@@ -841,9 +877,9 @@ export function CodeViewer({
           delBtn.type = 'button';
           delBtn.textContent = '删除';
           delBtn.style.background = 'transparent';
-          delBtn.style.border = '1px solid #30363d';
+          delBtn.style.border = '1px solid var(--border-strong)';
           delBtn.style.borderRadius = '4px';
-          delBtn.style.color = '#f85149';
+          delBtn.style.color = 'var(--red)';
           delBtn.style.fontSize = '11px';
           delBtn.style.padding = '1px 6px';
           delBtn.style.cursor = 'pointer';
@@ -987,7 +1023,7 @@ export function CodeViewer({
 
           const body = document.createElement('div');
           body.style.marginTop = '5px';
-          body.style.color = '#c9d1d9';
+          body.style.color = 'var(--text-secondary)';
           body.innerHTML = renderSimpleMdHtml(ann.contentMd);
 
           if (isLong && !isLongExpanded) {
@@ -1317,7 +1353,7 @@ export function CodeViewer({
           <>
             <Editor
               height="100%"
-              theme="codereader-obsidian"
+              theme={theme === 'light' ? 'gloss-parchment-light' : 'gloss-tokyo-slate'}
               path={`codereader:///${projectId}/${filePath}`}
               language={detectLanguage(filePath)}
               value={content}
@@ -1366,12 +1402,10 @@ export function CodeViewer({
           </>
         ) : (
           <div className="empty-state">
-            <div className="brand-icon" style={{ width: 44, height: 44, borderRadius: 12 }}>
-              <BookOpen size={22} color="#60a5fa" />
-            </div>
+            <GlossLogo size={46} />
             <div>
               <div style={{ fontSize: 16, fontWeight: 650, color: 'var(--text)', marginBottom: 6 }}>
-                AI Code Reader · 只读源码伴读视图
+                Gloss · 只读源码伴读视图
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
                 在左侧打开任意源码文件，框选代码即可弹出伴读解释或行内虚拟注释，绝不修改目标仓库文件。

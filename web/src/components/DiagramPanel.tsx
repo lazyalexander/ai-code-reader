@@ -18,27 +18,51 @@ import { computeNextPinchZoom, matchMermaidNodeLink } from '../helpers';
 import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types';
 import { VersionBar } from './CommitBadge';
 
-mermaid.initialize({
-  startOnLoad: false,
-  theme: 'dark',
-  securityLevel: 'strict',
-  flowchart: { curve: 'basis' },
-  themeVariables: {
-    darkMode: true,
-    background: '#0d1117',
-    primaryColor: '#1b2838',
-    primaryTextColor: '#e6edf3',
-    primaryBorderColor: '#58a6ff',
-    lineColor: '#8b949e',
-    secondaryColor: '#161b22',
-    tertiaryColor: '#12171e',
-  },
-});
+function configureMermaid(theme: 'dark' | 'light') {
+  if (theme === 'light') {
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: 'base',
+      securityLevel: 'strict',
+      flowchart: { curve: 'basis' },
+      themeVariables: {
+        darkMode: false,
+        background: '#f4f1ea',
+        primaryColor: '#e6ecfa',
+        primaryTextColor: '#1e2028',
+        primaryBorderColor: '#2e6be6',
+        lineColor: '#666b7a',
+        secondaryColor: '#fbf9f4',
+        tertiaryColor: '#eae4d7',
+      },
+    });
+  } else {
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: 'dark',
+      securityLevel: 'strict',
+      flowchart: { curve: 'basis' },
+      themeVariables: {
+        darkMode: true,
+        background: '#0f111a',
+        primaryColor: '#1b2236',
+        primaryTextColor: '#e2e8f5',
+        primaryBorderColor: '#7aa2f7',
+        lineColor: '#7e89a6',
+        secondaryColor: '#151824',
+        tertiaryColor: '#191d2c',
+      },
+    });
+  }
+}
+
+configureMermaid('dark');
 
 interface DiagramPanelProps {
   diagrams: Diagram[];
   fileGuides: FileGuide[];
   activeFile: string | null;
+  theme?: 'dark' | 'light';
   generating: boolean;
   genStatus: string | null;
   onCreateDepGraph: (opts: { guideId?: string; entryFile?: string }) => void;
@@ -103,12 +127,14 @@ function getInitialModalBox(): { x: number; y: number; width: number; height: nu
 
 function MermaidCanvas({
   diagram,
+  theme = 'dark',
   zoom,
   onZoomChange,
   onNaturalSize,
   onJumpToLink,
 }: {
   diagram: Diagram;
+  theme?: 'dark' | 'light';
   zoom: number;
   onZoomChange?: (nextZoom: number) => void;
   onNaturalSize?: (size: { width: number; height: number }, viewportWidth: number) => void;
@@ -145,6 +171,7 @@ function MermaidCanvas({
 
     const render = async () => {
       try {
+        configureMermaid(theme);
         const { svg } = await mermaid.render(`mmd_${uid}_${Date.now()}`, diagram.mermaidCode);
         if (cancelled || !containerRef.current) return;
         containerRef.current.innerHTML = svg;
@@ -211,7 +238,7 @@ function MermaidCanvas({
     return () => {
       cancelled = true;
     };
-  }, [diagram.id, diagram.mermaidCode, diagram.nodeLinks, uid]);
+  }, [diagram.id, diagram.mermaidCode, diagram.nodeLinks, uid, theme]);
 
   // Apply crisp vector width scaling whenever zoom changes (no re-render needed)
   useEffect(() => {
@@ -331,6 +358,7 @@ export function DiagramPanel({
   diagrams,
   fileGuides,
   activeFile,
+  theme = 'dark',
   generating,
   genStatus,
   onCreateDepGraph,
@@ -732,10 +760,10 @@ export function DiagramPanel({
                 margin: 0,
                 padding: 10,
                 overflow: 'auto',
-                background: '#0b0f14',
+                background: 'var(--code-block-bg)',
                 fontFamily: 'var(--font-mono)',
                 fontSize: 11.5,
-                color: '#c9d1d9',
+                color: 'var(--text-secondary)',
               }}
             >
               {activeDiagram.mermaidCode}
@@ -743,6 +771,7 @@ export function DiagramPanel({
           ) : (
             <MermaidCanvas
               diagram={activeDiagram}
+              theme={theme}
               zoom={zoom}
               onZoomChange={setZoom}
               onNaturalSize={(size, vpW) => {
@@ -915,6 +944,7 @@ export function DiagramPanel({
 
             <MermaidCanvas
               diagram={activeDiagram}
+              theme={theme}
               zoom={modalZoom}
               onZoomChange={setModalZoom}
               onNaturalSize={(size, vpW) => {
