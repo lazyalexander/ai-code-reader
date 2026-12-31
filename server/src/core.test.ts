@@ -6,9 +6,10 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildTreeEntriesFromPaths, parseGitHubOwnerRepo } from './githubReader.js';
 import { DatabaseSync } from 'node:sqlite';
-import { computeVersionInfo, explainCacheKey, hashSnippet, ReaderDatabase, sameCommit } from './db.js';
-import { commitExists, getGitHeadInfo, gitChangedFiles, listAllFiles, normalizeRemoteUrl, readFileAtCommit, reanchorSnippet, resolveSafePath, validateRange } from './fsReader.js';
-import type { LspManager } from './lspManager.js';
+import { runAgyStream } from './agyRunner.js';
+import { computeVersionInfo, currentCommit, explainCacheKey, hashSnippet, ReaderDatabase, sameCommit } from './db.js';
+import { commitExists, ensureGitInfoExclude, getGitHeadInfo, gitChangedFiles, listAllFiles, listAttachmentFiles, normalizeRelPath, normalizeRemoteUrl, readFileAtCommit, readFileSlice, reanchorSnippet, resolveProjectAttachmentDir, resolveSafePath, scanWorkspaceRepos, searchRepo, validateRange } from './fsReader.js';
+import { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
   computeFileReadingOrder,
@@ -440,6 +441,321 @@ describe('commit scoping & staleness', () => {
       // Diff unavailable (e.g. commit missing locally, compare API down) => commit-differs means stale
       assert.equal(computeVersionInfo('deadbee', c2, ['a.py'], () => null).status, 'stale');
       assert.equal(gitChangedFiles(tmpDir, 'deadbee', c2), null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('bug reproduction suite (server)', () => {
+  it('blocks cross-project overwrites in upsertAnnotation & saveReadingPlan and clears orphan active_step_id', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-iso-'));
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const dirA = path.join(tmpDir, 'projA');
+      const dirB = path.join(tmpDir, 'projB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      const projA = db.upsertProject(dirA, 'A');
+      const projB = db.upsertProject(dirB, 'B');
+
+      const annA = db.upsertAnnotation({
+        projectId: projA.id,
+        filePath: 'a.py',
+        startLine: 1,
+        endLine: 2,
+        title: 'Original A',
+        contentMd: 'Body A',
+      });
+      assert.throws(() =>
+        db.upsertAnnotation({
+          id: annA.id,
+          projectId: projB.id,
+          filePath: 'b.py',
+          startLine: 1,
+          endLine: 1,
+          title: 'Hijack',
+          contentMd: 'Evil',
+        })
+      );
+      assert.equal(db.getAnnotation(annA.id)?.title, 'Original A');
+
+      const planA = db.saveReadingPlan({
+        projectId: projA.id,
+        title: 'Plan A',
+        topic: 'topic',
+        goal: 'goal',
+        steps: [{ filePath: 'a.py', reason: 'r1' }],
+      });
+      assert.throws(() =>
+        db.saveReadingPlan({
+          projectId: projB.id,
+          planId: planA.id,
+          title: 'Hijack Plan',
+          topic: 't',
+          goal: 'g',
+          steps: [{ filePath: 'b.py', reason: 'r2' }],
+        })
+      );
+      assert.equal(db.getReadingPlan(planA.id)?.title, 'Plan A');
+
+      db.updateReaderContext(projA.id, { activeStepId: planA.steps[0].id });
+      db.saveReadingPlan({
+        projectId: projA.id,
+        planId: planA.id,
+        title: 'Plan A v2',
+        topic: 'topic',
+        goal: 'goal',
+        steps: [{ filePath: 'a.py', reason: 'new step' }],
+      });
+      assert.equal(db.getReaderContext(projA.id)?.activeStepId, null);
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates legacy dep_graph_cache containing orphan project_id without FK failure', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-fk-'));
+    try {
+      const dbPath = path.join(tmpDir, 'study.db');
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+          agy_conversation_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE dep_graph_cache (project_id TEXT PRIMARY KEY, graph_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO dep_graph_cache VALUES ('deleted-project', '{}', '2026-01-01');
+      `);
+      legacy.close();
+      const db = new ReaderDatabase(dbPath);
+      assert.equal(db.getDepGraphCache('deleted-project', null), null);
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles searchRepo hyphen queries (--), normalizes paths, and reads history cleanly', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-fsbug-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'src/app.py'), 'flag = "-v"\n', 'utf8');
+
+      assert.equal(normalizeRelPath(tmpDir, './src/../src/app.py'), 'src/app.py');
+      const slice = readFileSlice(tmpDir, './src/app.py');
+      assert.equal(slice.path, 'src/app.py');
+
+      const matches = searchRepo(tmpDir, '-v');
+      assert.equal(matches.length, 1);
+      assert.equal(matches[0].filePath, 'src/app.py');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates overlay layers on re-import with same name and baseCommit', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-ovdup-'));
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const project = db.upsertProject(tmpDir, 'demo');
+      db.upsertOverlayLayer({
+        projectId: project.id,
+        name: 'Team Guide',
+        baseCommit: 'abc1234',
+        baseBranch: 'main',
+        annotations: [],
+      });
+      db.upsertOverlayLayer({
+        projectId: project.id,
+        name: 'Team Guide',
+        baseCommit: 'abc1234',
+        baseBranch: 'main',
+        annotations: [
+          {
+            id: 'x1',
+            filePath: 'a.py',
+            symbolName: null,
+            startLine: 1,
+            endLine: 1,
+            codeSnippet: 'x = 1',
+            codeHash: hashSnippet('x = 1'),
+            title: 'Note',
+            contentMd: 'Updated',
+            sourceType: 'user_note',
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      });
+      const layers = db.listOverlayLayers(project.id);
+      assert.equal(layers.length, 1);
+      assert.equal(layers[0].annotationCount, 1);
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('currentCommit prefers live HEAD over stale pinnedCommit for local repos', () => {
+    assert.equal(currentCommit({ pinnedCommit: 'c111111' }, 'c222222'), 'c222222');
+    assert.equal(currentCommit({ pinnedCommit: 'c111111' }, null), 'c111111');
+  });
+
+  it('agyRunner decodes split UTF-8 chunks, flushes trailing JSON, and rejects on cancel/SIGTERM', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-agy-'));
+    const prevBin = process.env.AGY_BIN;
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const project = db.upsertProject(tmpDir, 'agy-test');
+
+      const okScript = path.join(tmpDir, 'mock-agy-ok.mjs');
+      fs.writeFileSync(
+        okScript,
+        `#!/usr/bin/env node
+const prefix = Buffer.from('{"event":"step_update","step_update":{"text_delta":"');
+const cjk = Buffer.from('中文测试', 'utf8');
+const suffix = Buffer.from('"}}\\n');
+process.stdout.write(Buffer.concat([prefix, cjk.subarray(0, 2)]));
+setTimeout(() => {
+  process.stdout.write(Buffer.concat([cjk.subarray(2), suffix]));
+  // Write final result WITHOUT trailing newline
+  process.stdout.write('{"event":"result","result":{"response":"中文测试"}}');
+}, 15);
+`,
+        { mode: 0o755 }
+      );
+      process.env.AGY_BIN = okScript;
+      const events: string[] = [];
+      const res1 = await runAgyStream(
+        db,
+        { project, context: null, action: 'qa', prompt: 'hi', isolated: true },
+        (ev) => events.push(ev.type)
+      ).done;
+      assert.equal(res1.fullText, '中文测试');
+      assert.ok(events.includes('result'));
+
+      const hangScript = path.join(tmpDir, 'mock-agy-hang.mjs');
+      fs.writeFileSync(
+        hangScript,
+        `#!/usr/bin/env node
+process.stdout.write('{"event":"step_update","step_update":{"text_delta":"partial"}}\\n');
+setInterval(() => {}, 1000);
+`,
+        { mode: 0o755 }
+      );
+      process.env.AGY_BIN = hangScript;
+      const runner = runAgyStream(
+        db,
+        { project, context: null, action: 'qa', prompt: 'hi', isolated: true },
+        () => {}
+      );
+      setTimeout(() => runner.cancel(), 40);
+      await assert.rejects(runner.done);
+      db.close();
+    } finally {
+      if (prevBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('LspManager treats files inside symlinked rootPath as internal and handles missing binary without crashing', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-lsp-'));
+    const realRoot = path.join(tmpDir, 'real');
+    const linkRoot = path.join(tmpDir, 'link');
+    fs.mkdirSync(realRoot, { recursive: true });
+    fs.symlinkSync(realRoot, linkRoot);
+    const lsp = new LspManager();
+    const prevPyright = process.env.PYRIGHT_BIN;
+    try {
+      fs.writeFileSync(
+        path.join(realRoot, 'mod.py'),
+        'def target_fn():\n    return 42\n\ndef caller():\n    return target_fn()\n',
+        'utf8'
+      );
+      const locs = await lsp.definition(linkRoot, 'mod.py', 5, 12);
+      assert.ok(locs.length >= 1, 'Expected pyright definition');
+      assert.equal(locs[0].isExternal, false);
+      assert.equal(locs[0].filePath, 'mod.py');
+
+      // Missing pyright binary must reject promise cleanly rather than crashing Node with uncaught error
+      process.env.PYRIGHT_BIN = path.join(tmpDir, 'missing-pyright-bin');
+      const lspBad = new LspManager();
+      await assert.rejects(lspBad.definition(realRoot, 'mod.py', 5, 12));
+      lspBad.closeAll();
+    } finally {
+      if (prevPyright === undefined) delete process.env.PYRIGHT_BIN;
+      else process.env.PYRIGHT_BIN = prevPyright;
+      lsp.closeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('workspace roots & project attachment directories', () => {
+  it('scans workspace roots for git repos up to depth 2 and skips hidden/ignored dirs', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-ws-'));
+    try {
+      const wsRoot = path.join(tmpDir, 'Projects');
+      const repo1 = path.join(wsRoot, 'repo-alpha');
+      const repo2 = path.join(wsRoot, 'group', 'repo-beta');
+      const hiddenRepo = path.join(wsRoot, '.hidden-repo');
+      fs.mkdirSync(repo1, { recursive: true });
+      fs.mkdirSync(repo2, { recursive: true });
+      fs.mkdirSync(hiddenRepo, { recursive: true });
+      execFileSync('git', ['init'], { cwd: repo1 });
+      execFileSync('git', ['init'], { cwd: repo2 });
+      execFileSync('git', ['init'], { cwd: hiddenRepo });
+
+      const found = scanWorkspaceRepos([wsRoot]);
+      assert.deepEqual(
+        found.map((r) => r.name),
+        ['repo-alpha', 'repo-beta']
+      );
+      assert.equal(found[0].rootPath, path.resolve(repo1));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists app settings & switches between external bucket and repo_local .codereader with git exclude', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-att-'));
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const repoDir = path.join(tmpDir, 'my-repo');
+      const attachRoot = path.join(tmpDir, 'attachments');
+      fs.mkdirSync(repoDir, { recursive: true });
+      execFileSync('git', ['init'], { cwd: repoDir });
+
+      const updated = db.updateAppSettings({
+        workspaceRoots: [tmpDir, tmpDir],
+        attachmentsRoot: attachRoot,
+      });
+      assert.deepEqual(updated.workspaceRoots, [path.resolve(tmpDir)]);
+      assert.equal(updated.attachmentsRoot, path.resolve(attachRoot));
+
+      const project = db.upsertProject(repoDir, 'my-repo');
+      assert.equal(project.attachmentMode, 'external');
+      const extDir = resolveProjectAttachmentDir(project, updated.attachmentsRoot);
+      assert.ok(extDir.startsWith(path.resolve(attachRoot) + path.sep));
+
+      const switched = db.setProjectAttachmentMode(project.id, 'repo_local')!;
+      assert.equal(switched.attachmentMode, 'repo_local');
+      const localDir = resolveProjectAttachmentDir(switched, updated.attachmentsRoot);
+      assert.equal(localDir, path.join(path.resolve(repoDir), '.codereader'));
+
+      assert.equal(ensureGitInfoExclude(repoDir, '.codereader/'), true);
+      assert.equal(ensureGitInfoExclude(repoDir, '.codereader/'), false); // idempotent
+      const excludeText = fs.readFileSync(path.join(repoDir, '.git/info/exclude'), 'utf8');
+      assert.ok(excludeText.includes('.codereader/'));
+
+      fs.mkdirSync(path.join(localDir, 'plans'), { recursive: true });
+      fs.writeFileSync(path.join(localDir, 'plans', 'guide.md'), '# hello', 'utf8');
+      const files = listAttachmentFiles(localDir);
+      assert.equal(files.length, 1);
+      assert.equal(files[0].category, 'plans');
+      assert.equal(files[0].name, 'guide.md');
+      db.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -48,6 +48,7 @@ const LSP_SYMBOL_KIND: Record<number, string> = {
 };
 
 function findPyrightBin(): string {
+  if (process.env.PYRIGHT_BIN) return process.env.PYRIGHT_BIN;
   const localBin = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     '../node_modules/.bin/pyright-langserver'
@@ -99,43 +100,60 @@ class PyrightSession {
 
     proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));
     proc.stderr.resume();
-    proc.on('exit', () => {
+    proc.stdin.on('error', () => {
+      // Ignore EPIPE when pyright exits while writing
+    });
+    const cleanupProcess = (reason: string) => {
+      if (this.proc !== proc) return;
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
-        p.reject(new Error('pyright-langserver exited unexpectedly'));
+        p.reject(new Error(reason));
       }
       this.pending.clear();
       this.openedDocs.clear();
+      this.recvBuf = Buffer.alloc(0);
       this.proc = null;
       this.initPromise = null;
+    };
+    proc.on('error', (err) => {
+      cleanupProcess(`pyright-langserver error: ${err.message}`);
+    });
+    proc.on('exit', () => {
+      cleanupProcess('pyright-langserver exited unexpectedly');
     });
 
     const rootUri = pathToFileURL(this.rootPath).href;
-    await this.request(
-      'initialize',
-      {
-        processId: process.pid,
-        rootPath: this.rootPath,
-        rootUri,
-        workspaceFolders: [{ uri: rootUri, name: path.basename(this.rootPath) }],
-        capabilities: {
-          textDocument: {
-            definition: { linkSupport: true },
-            references: {},
-            hover: { contentFormat: ['markdown', 'plaintext'] },
-            documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+    try {
+      await this.request(
+        'initialize',
+        {
+          processId: process.pid,
+          rootPath: this.rootPath,
+          rootUri,
+          workspaceFolders: [{ uri: rootUri, name: path.basename(this.rootPath) }],
+          capabilities: {
+            textDocument: {
+              definition: { linkSupport: true },
+              references: {},
+              hover: { contentFormat: ['markdown', 'plaintext'] },
+              documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+            },
+            workspace: {
+              configuration: true,
+              workspaceFolders: true,
+            },
           },
-          workspace: {
-            configuration: true,
-            workspaceFolders: true,
+          initializationOptions: {
+            diagnosticMode: 'openFilesOnly',
           },
         },
-        initializationOptions: {
-          diagnosticMode: 'openFilesOnly',
-        },
-      },
-      20000
-    );
+        20000
+      );
+    } catch (err) {
+      if (!proc.killed) proc.kill('SIGTERM');
+      cleanupProcess((err as Error).message);
+      throw err;
+    }
 
     this.notify('initialized', {});
   }
@@ -296,11 +314,14 @@ class PyrightSession {
     end: { line: number; character: number };
   }): LspLocation {
     const absPath = fileURLToPath(rawUri);
-    const rootResolved = path.resolve(this.rootPath);
+    const rootResolved = fs.existsSync(this.rootPath)
+      ? fs.realpathSync(this.rootPath)
+      : path.resolve(this.rootPath);
+    const absReal = fs.existsSync(absPath) ? fs.realpathSync(absPath) : absPath;
     const inside =
-      absPath === rootResolved || absPath.startsWith(rootResolved + path.sep);
+      absReal === rootResolved || absReal.startsWith(rootResolved + path.sep);
     const filePath = inside
-      ? path.relative(rootResolved, absPath).split(path.sep).join('/')
+      ? path.relative(rootResolved, absReal).split(path.sep).join('/')
       : absPath;
 
     return {

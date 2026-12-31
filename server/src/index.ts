@@ -17,18 +17,24 @@ import {
   currentCommit,
   explainCacheKey,
   hashSnippet,
+  sameCommit,
 } from './db.js';
 import { eventBus } from './events.js';
 import {
   commitExists,
   describeContext,
+  ensureGitInfoExclude,
   getGitHeadInfo,
   gitChangedFiles,
   listAllFiles,
+  listAttachmentFiles,
   listTree,
+  normalizeRelPath,
   readFileAtCommit,
   readFileSlice,
   reanchorSnippet,
+  resolveProjectAttachmentDir,
+  scanWorkspaceRepos,
   searchRepo,
   validateRange,
 } from './fsReader.js';
@@ -101,15 +107,21 @@ app.get('/api/events', (req, res) => {
   res.flushHeaders();
 
   const projectFilter = typeof req.query.projectId === 'string' ? req.query.projectId : null;
-  res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+  if (!res.writableEnded && !res.destroyed) {
+    res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+  }
 
   const unsubscribe = eventBus.subscribe((event) => {
     if (projectFilter && event.projectId !== projectFilter) return;
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    }
   });
 
   const keepAlive = setInterval(() => {
-    res.write(': ping\n\n');
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(': ping\n\n');
+    }
   }, 20000);
 
   req.on('close', () => {
@@ -118,9 +130,85 @@ app.get('/api/events', (req, res) => {
   });
 });
 
+// --- App Settings & Workspace Repo Discovery ---
+app.get('/api/settings', (_req, res) => {
+  res.json({ settings: db.getAppSettings() });
+});
+
+app.put('/api/settings', (req, res) => {
+  const schema = z.object({
+    workspaceRoots: z.array(z.string().min(1)).optional(),
+    attachmentsRoot: z.string().min(1).optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const settings = db.updateAppSettings(parsed.data);
+  res.json({ settings });
+});
+
+app.get('/api/workspace-repos', (_req, res) => {
+  const settings = db.getAppSettings();
+  const projectsByPath = new Map(
+    db.listProjects().map((p) => [p.rootPath, p.id])
+  );
+  const repos = scanWorkspaceRepos(settings.workspaceRoots).map((r) => ({
+    ...r,
+    openedProjectId: projectsByPath.get(r.rootPath) ?? null,
+  }));
+  res.json({ workspaceRoots: settings.workspaceRoots, repos });
+});
+
 // --- Projects & Repository Browsing ---
 app.get('/api/projects', (_req, res) => {
   res.json({ projects: db.listProjects() });
+});
+
+app.patch('/api/projects/:id/settings', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const schema = z.object({
+    attachmentMode: z.enum(['external', 'repo_local']),
+    addGitExclude: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  if (parsed.data.attachmentMode === 'repo_local' && isGitHubVirtualPath(project.rootPath)) {
+    res.status(400).json({ error: 'GitHub 只读虚拟项目不支持写入项目内 .codereader 目录' });
+    return;
+  }
+  if (parsed.data.attachmentMode === 'repo_local' && parsed.data.addGitExclude !== false) {
+    try {
+      ensureGitInfoExclude(project.rootPath, '.codereader/');
+    } catch {
+      // non-fatal if .git/info/exclude is not writable
+    }
+  }
+  const updated = db.setProjectAttachmentMode(project.id, parsed.data.attachmentMode) ?? project;
+  const attachmentDir = resolveProjectAttachmentDir(updated, db.getAppSettings().attachmentsRoot);
+  res.json({ project: updated, attachmentMode: updated.attachmentMode, attachmentDir });
+});
+
+app.get('/api/projects/:id/attachments', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const attachmentDir = resolveProjectAttachmentDir(project, db.getAppSettings().attachmentsRoot);
+  res.json({
+    attachmentMode: project.attachmentMode,
+    attachmentDir,
+    files: listAttachmentFiles(attachmentDir),
+  });
 });
 
 function getOrFetchGitHubTree(owner: string, repo: string, commit: string): string[] {
@@ -182,9 +270,11 @@ type ProjectRow = NonNullable<ReturnType<typeof db.getProject>>;
 
 // --- Commit scoping & staleness ---
 
-/** Commit that new generated content is attributed to (pinned baseline, else live HEAD). */
+/** Commit that new generated content is attributed to (live HEAD for local repos, pinned baseline for virtual repos). */
 function resolveCurrentCommit(project: ProjectRow): string | null {
-  if (project.pinnedCommit) return project.pinnedCommit;
+  if (isGitHubVirtualPath(project.rootPath)) {
+    return project.pinnedCommit || getProjectGitInfo(project).commit || null;
+  }
   return currentCommit(project, getProjectGitInfo(project).commit);
 }
 
@@ -254,9 +344,12 @@ function buildProjectBundle(projectInput: ProjectRow) {
     project = db.setProjectPinnedCommit(project.id, gitInfo.commit) ?? project;
   }
   const commitChanged = Boolean(
-    project.pinnedCommit && gitInfo.commit && project.pinnedCommit !== gitInfo.commit
+    project.pinnedCommit && gitInfo.commit && !sameCommit(project.pinnedCommit, gitInfo.commit)
   );
-  const assets = versionedAssets(project, currentCommit(project, gitInfo.commit));
+  const effectiveCommit = isGitHubVirtualPath(project.rootPath)
+    ? gitInfo.commit || project.pinnedCommit
+    : currentCommit(project, gitInfo.commit);
+  const assets = versionedAssets(project, effectiveCommit);
   return {
     project,
     gitInfo,
@@ -322,9 +415,13 @@ app.post('/api/projects/:id/pin-commit', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
-  const gitInfo = getGitHeadInfo(project.rootPath);
-  const updatedProject = db.setProjectPinnedCommit(project.id, gitInfo.commit) ?? project;
-  lspManager.resetProject(project.rootPath);
+  const gitInfo = getProjectGitInfo(project);
+  const nextCommit = gitInfo.commit || project.pinnedCommit;
+  const updatedProject = db.setProjectPinnedCommit(project.id, nextCommit) ?? project;
+  const ghRef = isGitHubVirtualPath(project.rootPath) ? parseGitHubOwnerRepo(project.rootPath) : null;
+  if (!ghRef) {
+    lspManager.resetProject(project.rootPath);
+  }
 
   // Batch re-anchor all annotations in the project against current files
   const allAnns = db.listAnnotations(project.id);
@@ -341,7 +438,9 @@ app.post('/api/projects/:id/pin-commit', (req, res) => {
   for (const [fp, anns] of byFile.entries()) {
     let content: string | null = null;
     try {
-      content = readFileSlice(project.rootPath, fp).content;
+      content = ghRef
+        ? getOrFetchGitHubFile(ghRef.owner, ghRef.repo, nextCommit || 'HEAD', fp).content
+        : readFileSlice(project.rootPath, fp).content;
     } catch {
       stale += anns.length;
       continue;
@@ -509,8 +608,16 @@ app.get('/api/projects/:id/file', (req, res) => {
   const commit = typeof req.query.commit === 'string' && req.query.commit.trim()
     ? req.query.commit.trim()
     : undefined;
-  const startLine = req.query.startLine ? Number(req.query.startLine) : undefined;
-  const endLine = req.query.endLine ? Number(req.query.endLine) : undefined;
+  const startLine = req.query.startLine !== undefined ? Number(req.query.startLine) : undefined;
+  const endLine = req.query.endLine !== undefined ? Number(req.query.endLine) : undefined;
+  if (startLine !== undefined && (!Number.isInteger(startLine) || startLine < 1)) {
+    res.status(400).json({ error: 'Invalid query parameter: startLine' });
+    return;
+  }
+  if (endLine !== undefined && (!Number.isInteger(endLine) || endLine < 1)) {
+    res.status(400).json({ error: 'Invalid query parameter: endLine' });
+    return;
+  }
   try {
     let file: { path: string; totalLines: number; startLine: number; endLine: number; content: string; commit?: string };
     if (isGitHubVirtualPath(project.rootPath)) {
@@ -572,7 +679,12 @@ app.get('/api/projects/:id/file', (req, res) => {
     const overlayAnnotations = fullView
       ? overlayLayers.flatMap((layer) =>
           layer.annotations
-            .filter((entry) => entry.filePath === file.path)
+            .filter(
+              (entry) =>
+                (isGitHubVirtualPath(project.rootPath)
+                  ? path.posix.normalize(entry.filePath.replace(/\\/g, '/').replace(/^\/+/, ''))
+                  : normalizeRelPath(project.rootPath, entry.filePath)) === file.path
+            )
             .map((entry) => {
               const check = reanchorSnippet(
                 file.content,
@@ -725,6 +837,38 @@ app.patch('/api/steps/:stepId', (req, res) => {
   res.json({ step: updated });
 });
 
+app.post('/api/plans/:planId/save-attachment', (req, res) => {
+  const plan = db.getReadingPlan(req.params.planId);
+  const md = db.exportPlanMarkdown(req.params.planId);
+  if (!plan || !md) {
+    res.status(404).json({ error: 'Plan not found' });
+    return;
+  }
+  const project = db.getProject(plan.projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const attachmentDir = resolveProjectAttachmentDir(project, db.getAppSettings().attachmentsRoot);
+  const plansDir = path.resolve(attachmentDir, 'plans');
+  if (project.attachmentMode === 'repo_local') {
+    try {
+      ensureGitInfoExclude(project.rootPath, '.codereader/');
+    } catch {
+      // ignore
+    }
+  }
+  fs.mkdirSync(plansDir, { recursive: true });
+  const slug = plan.title.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_').replace(/^_+|_+$/g, '') || plan.id;
+  const filePath = path.resolve(plansDir, `${slug}.md`);
+  if (!filePath.startsWith(plansDir + path.sep)) {
+    res.status(400).json({ error: 'Invalid plan title for filename' });
+    return;
+  }
+  fs.writeFileSync(filePath, md, 'utf8');
+  res.json({ filePath, attachmentDir });
+});
+
 app.get('/api/plans/:planId/export', (req, res) => {
   const md = db.exportPlanMarkdown(req.params.planId);
   if (!md) {
@@ -742,7 +886,12 @@ app.get('/api/projects/:id/annotations', (req, res) => {
     res.status(404).json({ error: 'Project not found' });
     return;
   }
-  const filePath = typeof req.query.filePath === 'string' ? req.query.filePath : undefined;
+  const rawFilePath = typeof req.query.filePath === 'string' ? req.query.filePath : undefined;
+  const filePath = rawFilePath
+    ? isGitHubVirtualPath(project.rootPath)
+      ? path.posix.normalize(rawFilePath.replace(/\\/g, '/').replace(/^\/+/, ''))
+      : normalizeRelPath(project.rootPath, rawFilePath)
+    : undefined;
   res.json({ annotations: db.listAnnotations(project.id, filePath) });
 });
 
@@ -873,11 +1022,11 @@ app.post('/api/projects/:id/overlays/export', (req, res) => {
     return;
   }
 
-  const gitInfo = getGitHeadInfo(project.rootPath);
+  const gitInfo = getProjectGitInfo(project);
   const lockedToRemote =
     !!parsed.data.commit &&
     !!gitInfo.upstreamCommit &&
-    parsed.data.commit === gitInfo.upstreamCommit;
+    sameCommit(parsed.data.commit, gitInfo.upstreamCommit);
   const hasUnpublishedLocal = gitInfo.dirty || gitInfo.headPublished === false;
 
   if (!lockedToRemote && hasUnpublishedLocal && !parsed.data.force) {
@@ -918,15 +1067,26 @@ app.post('/api/projects/:id/overlays/export', (req, res) => {
     })),
   };
 
-  // Write sidecar file strictly outside target repository (~/.codereader/overlays/<project>/)
-  const slug = project.name.replace(/[^\w.-]+/g, '_') || project.id;
-  const overlayDir = path.join(os.homedir(), '.codereader', 'overlays', slug);
+  // Write sidecar file into the project's active attachment directory (external bucket or <repo>/.codereader)
+  const attachmentDir = resolveProjectAttachmentDir(project, db.getAppSettings().attachmentsRoot);
+  if (project.attachmentMode === 'repo_local') {
+    try {
+      ensureGitInfoExclude(project.rootPath, '.codereader/');
+    } catch {
+      // ignore
+    }
+  }
+  const overlayDir = path.resolve(attachmentDir, 'overlays');
   fs.mkdirSync(overlayDir, { recursive: true });
-  const fileSlug = packName.replace(/[^\w\u4e00-\u9fa5@.-]+/g, '_');
-  const sidecarPath = path.join(overlayDir, `${fileSlug}.overlay.json`);
+  const fileSlug = packName.replace(/[^a-zA-Z0-9\u4e00-\u9fa5@_-]+/g, '_').replace(/^_+|_+$/g, '') || 'overlay';
+  const sidecarPath = path.resolve(overlayDir, `${fileSlug}.overlay.json`);
+  if (!sidecarPath.startsWith(overlayDir + path.sep)) {
+    res.status(400).json({ error: 'Invalid overlay pack name' });
+    return;
+  }
   fs.writeFileSync(sidecarPath, JSON.stringify(overlay, null, 2), 'utf8');
 
-  res.json({ overlay, sidecarPath });
+  res.json({ overlay, sidecarPath, attachmentDir });
 });
 
 app.post('/api/projects/:id/overlays/import', (req, res) => {
@@ -987,13 +1147,20 @@ app.post('/api/projects/:id/overlays/import', (req, res) => {
   }
 
   const now = new Date().toISOString();
-  const normalizedEntries = parsedOverlay.data.annotations.map((a) => ({
-    ...a,
-    symbolName: a.symbolName ?? null,
-    codeHash: a.codeHash || hashSnippet(a.codeSnippet || `${a.filePath}:${a.startLine}-${a.endLine}`),
-    createdAt: a.createdAt || now,
-    updatedAt: a.updatedAt || now,
-  }));
+  const isVirtual = isGitHubVirtualPath(project.rootPath);
+  const normalizedEntries = parsedOverlay.data.annotations.map((a) => {
+    const cleanPath = isVirtual
+      ? path.posix.normalize(a.filePath.trim().replace(/\\/g, '/').replace(/^\/+/, ''))
+      : normalizeRelPath(project.rootPath, a.filePath);
+    return {
+      ...a,
+      filePath: cleanPath,
+      symbolName: a.symbolName ?? null,
+      codeHash: a.codeHash || hashSnippet(a.codeSnippet || `${cleanPath}:${a.startLine}-${a.endLine}`),
+      createdAt: a.createdAt || now,
+      updatedAt: a.updatedAt || now,
+    };
+  });
 
   const layer = db.upsertOverlayLayer({
     projectId: project.id,
@@ -1007,7 +1174,7 @@ app.post('/api/projects/:id/overlays/import', (req, res) => {
   });
   const overlays = db.listOverlayLayers(project.id);
   const commitAvailableLocally = layer.baseCommit
-    ? commitExists(project.rootPath, layer.baseCommit)
+    ? isVirtual || commitExists(project.rootPath, layer.baseCommit)
     : true;
   eventBus.emit({ type: 'overlays_changed', projectId: project.id, overlays });
   res.json({ layer, overlays, commitAvailableLocally });
@@ -1712,7 +1879,7 @@ app.post('/api/projects/:id/diagrams/dep-graph', async (req, res) => {
 
     if (parsed.data.guideId) {
       const guide = db.getFileGuide(parsed.data.guideId);
-      if (!guide) {
+      if (!guide || guide.projectId !== project.id) {
         res.status(404).json({ error: 'FileGuide not found' });
         return;
       }
@@ -1834,6 +2001,51 @@ app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
   } finally {
     if (!res.writableEnded) res.end();
   }
+});
+
+app.post('/api/diagrams/:id/save-attachment', (req, res) => {
+  const diagram = db.getDiagram(req.params.id);
+  if (!diagram) {
+    res.status(404).json({ error: 'Diagram not found' });
+    return;
+  }
+  const project = db.getProject(diagram.projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const attachmentDir = resolveProjectAttachmentDir(project, db.getAppSettings().attachmentsRoot);
+  const diagramsDir = path.resolve(attachmentDir, 'diagrams');
+  if (project.attachmentMode === 'repo_local') {
+    try {
+      ensureGitInfoExclude(project.rootPath, '.codereader/');
+    } catch {
+      // ignore
+    }
+  }
+  fs.mkdirSync(diagramsDir, { recursive: true });
+  const slug = diagram.title.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_').replace(/^_+|_+$/g, '') || diagram.id;
+  const linksMd = Object.entries(diagram.nodeLinks ?? {})
+    .map(([k, v]) => `- \`${k}\`: \`${v.filePath}${v.line ? `:${v.line}` : ''}\`${v.label ? ` — ${v.label}` : ''}`)
+    .join('\n');
+  const md = [
+    `# ${diagram.title}`,
+    '',
+    diagram.description,
+    '',
+    '```mermaid',
+    diagram.mermaidCode,
+    '```',
+    ...(linksMd ? ['', '## 节点源码映射', '', linksMd] : []),
+    '',
+  ].join('\n');
+  const filePath = path.resolve(diagramsDir, `${slug}.md`);
+  if (!filePath.startsWith(diagramsDir + path.sep)) {
+    res.status(400).json({ error: 'Invalid diagram title for filename' });
+    return;
+  }
+  fs.writeFileSync(filePath, md, 'utf8');
+  res.json({ filePath, attachmentDir });
 });
 
 app.delete('/api/diagrams/:id', (req, res) => {

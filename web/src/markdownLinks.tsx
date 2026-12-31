@@ -1,4 +1,5 @@
 import { createContext, type ReactNode, useContext } from 'react';
+import { isMarkdownBlockCode } from './helpers';
 
 export interface SymbolAnchor {
   filePath: string;
@@ -186,17 +187,20 @@ function InlineMarkdownLink({
 function InlineMarkdownCode({
   className,
   children,
+  node,
   ...props
 }: {
   className?: string;
   children?: ReactNode;
+  node?: { position?: { start?: { line?: number }; end?: { line?: number } } };
 }) {
   const { qaId, anchors, onJumpFile, onJumpSymbol } = useContext(MarkdownJumpContext);
   const insideLink = useContext(InsideLinkContext);
-  const isBlock = !!className?.includes('language-');
+  const rawText = String(children ?? '');
+  const isBlock = isMarkdownBlockCode(className, rawText, node);
 
   if (!isBlock && !insideLink) {
-    const text = String(children ?? '').replace(/\n$/, '');
+    const text = rawText.replace(/\n$/, '');
     const fileRef = parseFileRef(text);
     if (fileRef) {
       return (

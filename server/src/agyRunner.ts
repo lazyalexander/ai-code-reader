@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { ReaderDatabase } from './db.js';
 import type { Project, ReaderContext } from './types.js';
 
@@ -122,61 +123,67 @@ export function runAgyStream(
   });
 
   let buffer = '';
+  const decoder = new StringDecoder('utf8');
   let stderrBuf = '';
   let capturedConvId: string | null = input.isolated ? null : input.project.agyConversationId;
   let fullText = '';
 
+  const processLine = (rawLine: string) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const eventName = parsed.event as string | undefined;
+    if (eventName === 'init') {
+      const convId = parsed.conversation_id ? String(parsed.conversation_id) : undefined;
+      if (convId) {
+        capturedConvId = convId;
+        if (!input.isolated) db.setProjectConversationId(input.project.id, convId);
+      }
+      onEvent({ type: 'init', conversationId: convId });
+    } else if (eventName === 'step_update') {
+      const su = (parsed.step_update ?? {}) as Record<string, unknown>;
+      const stepType = su.step_type ? String(su.step_type) : undefined;
+      const state = su.state ? String(su.state) : undefined;
+      const textDelta = typeof su.text_delta === 'string' ? su.text_delta : undefined;
+      if (textDelta) {
+        fullText += textDelta;
+        onEvent({ type: 'delta', text: textDelta, stepType, state });
+      } else if (stepType) {
+        onEvent({ type: 'step', stepType, state });
+      }
+    } else if (eventName === 'result') {
+      const res = (parsed.result ?? {}) as Record<string, unknown>;
+      const convId = res.conversation_id ? String(res.conversation_id) : capturedConvId ?? undefined;
+      if (convId) {
+        capturedConvId = convId;
+        if (!input.isolated) db.setProjectConversationId(input.project.id, convId);
+      }
+      const respText = typeof res.response === 'string' ? res.response : fullText;
+      if (!fullText && respText) fullText = respText;
+      onEvent({
+        type: 'result',
+        conversationId: convId,
+        response: respText,
+        usage: (res.usage as Record<string, unknown>) ?? undefined,
+      });
+    }
+  };
+
   const done = new Promise<{ conversationId: string | null; fullText: string }>((resolve, reject) => {
     child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
+      buffer += decoder.write(chunk);
       let newlineIdx: number;
       while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-        const rawLine = buffer.slice(0, newlineIdx).trim();
+        const rawLine = buffer.slice(0, newlineIdx);
         buffer = buffer.slice(newlineIdx + 1);
-        if (!rawLine) continue;
-
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(rawLine) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-
-        const eventName = parsed.event as string | undefined;
-        if (eventName === 'init') {
-          const convId = parsed.conversation_id ? String(parsed.conversation_id) : undefined;
-          if (convId) {
-            capturedConvId = convId;
-            if (!input.isolated) db.setProjectConversationId(input.project.id, convId);
-          }
-          onEvent({ type: 'init', conversationId: convId });
-        } else if (eventName === 'step_update') {
-          const su = (parsed.step_update ?? {}) as Record<string, unknown>;
-          const stepType = su.step_type ? String(su.step_type) : undefined;
-          const state = su.state ? String(su.state) : undefined;
-          const textDelta = typeof su.text_delta === 'string' ? su.text_delta : undefined;
-          if (textDelta) {
-            fullText += textDelta;
-            onEvent({ type: 'delta', text: textDelta, stepType, state });
-          } else if (stepType) {
-            onEvent({ type: 'step', stepType, state });
-          }
-        } else if (eventName === 'result') {
-          const res = (parsed.result ?? {}) as Record<string, unknown>;
-          const convId = res.conversation_id ? String(res.conversation_id) : capturedConvId ?? undefined;
-          if (convId) {
-            capturedConvId = convId;
-            if (!input.isolated) db.setProjectConversationId(input.project.id, convId);
-          }
-          const respText = typeof res.response === 'string' ? res.response : fullText;
-          if (!fullText && respText) fullText = respText;
-          onEvent({
-            type: 'result',
-            conversationId: convId,
-            response: respText,
-            usage: (res.usage as Record<string, unknown>) ?? undefined,
-          });
-        }
+        processLine(rawLine);
       }
     });
 
@@ -189,9 +196,18 @@ export function runAgyStream(
       reject(err);
     });
 
-    child.on('close', (code) => {
-      if (code !== 0 && code !== null) {
-        const msg = stderrBuf.trim() || `agy exited with code ${code}`;
+    child.on('close', (code, signal) => {
+      buffer += decoder.end();
+      if (buffer.length > 0) {
+        for (const leftover of buffer.split('\n')) {
+          processLine(leftover);
+        }
+        buffer = '';
+      }
+      if (signal !== null || code !== 0) {
+        const msg =
+          stderrBuf.trim() ||
+          (signal ? `agy terminated by signal ${signal}` : `agy exited with code ${code}`);
         onEvent({ type: 'error', message: msg });
         reject(new Error(msg));
         return;

@@ -25,6 +25,7 @@ import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { isEditableTarget } from '../helpers';
 import type { Annotation, LspLocation, ReadingTrailEntry } from '../types';
 import { ExplainPopover } from './ExplainPopover';
 import { TrailPopover } from './TrailPopover';
@@ -218,6 +219,7 @@ export function CodeViewer({
   const editorBodyRef = useRef<HTMLDivElement | null>(null);
   const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const viewZoneIdsRef = useRef<string[]>([]);
+  const [editorReadySeq, setEditorReadySeq] = useState(0);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [showTrail, setShowTrail] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
@@ -253,6 +255,12 @@ export function CodeViewer({
   onNotifyRef.current = onNotify;
   const onUpdateAnnotationRef = useRef(onUpdateAnnotation);
   onUpdateAnnotationRef.current = onUpdateAnnotation;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
+  const onDeleteAnnotationRef = useRef(onDeleteAnnotation);
+  onDeleteAnnotationRef.current = onDeleteAnnotation;
+  const viewCommitRef = useRef(viewCommit);
+  viewCommitRef.current = viewCommit;
 
   const openNoteComposer = (sel: CodeSelection, anchorOverride?: { top: number; left: number }) => {
     setSelection(sel);
@@ -287,11 +295,8 @@ export function CodeViewer({
   // Editor-scoped shortcuts: Option+A (toggle annotations), Cmd+K (explain/ask), Cmd+Shift+M (note)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const inEditable =
-        tag === 'INPUT' || tag === 'SELECT' || (tag === 'TEXTAREA' && !target?.classList.contains('inputarea'));
-      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyA') {
+      const inEditable = isEditableTarget(e.target);
+      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyA' && !inEditable) {
         e.preventDefault();
         setShowAnnotations((prev) => {
           const next = !prev;
@@ -301,7 +306,7 @@ export function CodeViewer({
         return;
       }
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (mod && e.key.toLowerCase() === 'k' && !inEditable) {
         const sel = selectionRef.current;
         e.preventDefault();
         if (sel) {
@@ -364,14 +369,14 @@ export function CodeViewer({
     if (!currentPath || !model || !sel || sel.isEmpty()) {
       setSelection(null);
       setPillVisible(false);
-      onSelectionChange(null);
+      onSelectionChangeRef.current(null);
       return;
     }
     const text = model.getValueInRange(sel);
     if (!text.trim()) {
       setSelection(null);
       setPillVisible(false);
-      onSelectionChange(null);
+      onSelectionChangeRef.current(null);
       return;
     }
     const next: CodeSelection = {
@@ -387,13 +392,17 @@ export function CodeViewer({
       setPopoverAnchor(computeAnchor(editor, sel));
       setPillVisible(true);
     }
-    onSelectionChange(next);
+    onSelectionChangeRef.current(next);
   };
 
   const triggerGoToDefinition = async (editor: monaco.editor.IStandaloneCodeEditor) => {
     const currentPath = filePathRef.current;
     const pos = editor.getPosition();
     if (!currentPath || !pos) return;
+    if (viewCommitRef.current) {
+      onNotifyRef.current('历史只读版本暂不支持 Pyright 跳转，请切回工作区代码');
+      return;
+    }
     if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
       onNotifyRef.current('当前仅支持 Python 文件的定义跳转');
       return;
@@ -425,6 +434,10 @@ export function CodeViewer({
     const pos = editor.getPosition();
     const model = editor.getModel();
     if (!currentPath || !pos || !model) return;
+    if (viewCommitRef.current) {
+      onNotifyRef.current('历史只读版本暂不支持 Pyright 引用查找，请切回工作区代码');
+      return;
+    }
     if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
       onNotifyRef.current('当前仅支持 Python 文件的引用查找');
       return;
@@ -436,6 +449,8 @@ export function CodeViewer({
   const handleMount: OnMount = (editor) => {
     editorRef.current = editor;
     decorationsRef.current = editor.createDecorationsCollection();
+    viewZoneIdsRef.current = [];
+    setEditorReadySeq((n) => n + 1);
 
     editor.addAction({
       id: 'codereader.gotoDefinition',
@@ -504,6 +519,11 @@ export function CodeViewer({
     editor.onDidDispose(() => {
       window.removeEventListener('mouseup', onWindowMouseUp);
       if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
+      if (editorRef.current === editor) {
+        editorRef.current = null;
+        decorationsRef.current = null;
+        viewZoneIdsRef.current = [];
+      }
     });
 
     editor.onDidChangeCursorSelection(() => {
@@ -515,7 +535,7 @@ export function CodeViewer({
         if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
         setSelection(null);
         setPillVisible(false);
-        onSelectionChange(null);
+        onSelectionChangeRef.current(null);
         return;
       }
 
@@ -527,7 +547,7 @@ export function CodeViewer({
     });
   };
 
-  // Clear selection when file changes
+  // Clear local popover/edit state when switching projects or files (do not wipe parent selection on programmatic jumps)
   useEffect(() => {
     setSelection(null);
     setPillVisible(false);
@@ -537,8 +557,14 @@ export function CodeViewer({
     setPopoverDismissed(false);
     setEditingId(null);
     editDraftRef.current = null;
-    onSelectionChange(null);
-  }, [filePath]);
+  }, [projectId, filePath]);
+
+  useEffect(() => {
+    if (showOverview) {
+      setPillVisible(false);
+      setExplainExpanded(false);
+    }
+  }, [showOverview]);
 
   // Register Pyright DefinitionProvider, HoverProvider, and cross-file EditorOpener
   useEffect(() => {
@@ -552,6 +578,7 @@ export function CodeViewer({
 
     const defDisposable = monaco.languages.registerDefinitionProvider('python', {
       async provideDefinition(model, position) {
+        if (viewCommitRef.current) return [];
         const relPath = extractRel(model.uri);
         if (!relPath) return [];
         try {
@@ -587,6 +614,7 @@ export function CodeViewer({
 
     const hoverDisposable = monaco.languages.registerHoverProvider('python', {
       async provideHover(model, position) {
+        if (viewCommitRef.current) return null;
         const relPath = extractRel(model.uri);
         if (!relPath) return null;
         try {
@@ -649,19 +677,19 @@ export function CodeViewer({
   // Reveal target line & column
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !focusTarget) return;
+    if (!editor || !focusTarget || showOverview || !filePath) return;
     editor.revealLineInCenter(focusTarget.line);
     editor.setPosition({
       lineNumber: focusTarget.line,
       column: focusTarget.column ?? 1,
     });
-  }, [focusTarget, filePath, content]);
+  }, [focusTarget, filePath, content, showOverview, editorReadySeq]);
 
   // Render decorations & ViewZones for virtual annotations
   useEffect(() => {
     const editor = editorRef.current;
     const decCollection = decorationsRef.current;
-    if (!editor || !decCollection) return;
+    if (!editor || !decCollection || showOverview) return;
 
     if (!filePath || !showAnnotations) {
       decCollection.clear();
@@ -822,7 +850,7 @@ export function CodeViewer({
           delBtn.addEventListener('mousedown', (e) => e.stopPropagation());
           delBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            onDeleteAnnotation(ann.id);
+            onDeleteAnnotationRef.current(ann.id);
           });
 
           actions.appendChild(toggleBtn);
@@ -1024,8 +1052,8 @@ export function CodeViewer({
 
     // Refine ViewZone height to actual rendered DOM height
     const rafId = requestAnimationFrame(() => {
-      if (!editorRef.current || createdZoneNodes.length === 0) return;
-      editorRef.current.changeViewZones((accessor) => {
+      if (editorRef.current !== editor || createdZoneNodes.length === 0) return;
+      editor.changeViewZones((accessor) => {
         for (const item of createdZoneNodes) {
           const actualH = item.card.scrollHeight;
           if (actualH > 0) {
@@ -1044,7 +1072,7 @@ export function CodeViewer({
     });
 
     return () => cancelAnimationFrame(rafId);
-  }, [filePath, content, annotations, showAnnotations, collapsedIds, expandedLongIds, editingId, onDeleteAnnotation]);
+  }, [filePath, content, annotations, showAnnotations, collapsedIds, expandedLongIds, editingId, showOverview, editorReadySeq]);
 
   // Close trail popover on Esc or outside click
   useEffect(() => {
@@ -1170,7 +1198,7 @@ export function CodeViewer({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {filePath && (filePath.endsWith('.py') || filePath.endsWith('.pyi')) && (
+          {!showingOverview && filePath && (filePath.endsWith('.py') || filePath.endsWith('.pyi')) && (
             <>
               <button
                 type="button"
@@ -1194,7 +1222,7 @@ export function CodeViewer({
               </button>
             </>
           )}
-          {selection && (
+          {!showingOverview && selection && (
             <>
               <span className="badge" style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>
                 L{selection.startLine}-{selection.endLine}

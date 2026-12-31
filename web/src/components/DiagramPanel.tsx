@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import mermaid from 'mermaid';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { computeNextPinchZoom, matchMermaidNodeLink } from '../helpers';
 import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types';
 import { VersionBar } from './CommitBadge';
 
@@ -187,13 +188,7 @@ function MermaidCanvas({
         nodeGroups.forEach((g) => {
           const gid = g.id || '';
           const text = (g.textContent || '').trim();
-          const matched = entries.find(([key, link]) => {
-            if (gid.includes(`-${key}-`) || gid === key || gid.endsWith(`-${key}`)) return true;
-            if (text && (text === key || text.includes(key) || (link.label && text.includes(link.label)))) {
-              return true;
-            }
-            return false;
-          });
+          const matched = matchMermaidNodeLink(gid, text, entries);
           if (matched) {
             const [, link] = matched;
             g.style.cursor = 'pointer';
@@ -234,11 +229,7 @@ function MermaidCanvas({
       if (!(e.ctrlKey || e.metaKey) || !onZoomChangeRef.current) return;
       e.preventDefault();
       const curZoom = zoomRef.current;
-      const nextZoom = clamp(
-        +(curZoom * Math.exp(-e.deltaY * 0.0045)).toFixed(2),
-        MIN_ZOOM,
-        MAX_ZOOM
-      );
+      const nextZoom = computeNextPinchZoom(curZoom, e.deltaY, MIN_ZOOM, MAX_ZOOM);
       if (nextZoom === curZoom) return;
 
       const rect = vp.getBoundingClientRect();
@@ -514,9 +505,13 @@ export function DiagramPanel({
 
   const handleCopy = async () => {
     if (!activeDiagram) return;
-    await navigator.clipboard.writeText(`\`\`\`mermaid\n${activeDiagram.mermaidCode}\n\`\`\``);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(`\`\`\`mermaid\n${activeDiagram.mermaidCode}\n\`\`\``);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable (e.g. insecure context or denied permission)
+    }
   };
 
   const handleExportMd = () => {

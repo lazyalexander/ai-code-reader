@@ -2,12 +2,37 @@ export type StepStatus = 'unread' | 'reading' | 'done' | 'question';
 
 export type AnnotationSource = 'ai_generated' | 'from_qa' | 'user_note';
 
+export type AttachmentMode = 'external' | 'repo_local';
+
+export interface AppSettings {
+  workspaceRoots: string[];
+  attachmentsRoot: string;
+}
+
+export interface WorkspaceRepo {
+  name: string;
+  rootPath: string;
+  workspaceRoot: string;
+  branch: string | null;
+  commit: string | null;
+  openedProjectId: string | null;
+}
+
+export interface ProjectAttachmentFile {
+  category: 'overlays' | 'plans' | 'diagrams';
+  name: string;
+  filePath: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
 export interface Project {
   id: string;
   name: string;
   rootPath: string;
   agyConversationId: string | null;
   pinnedCommit: string | null;
+  attachmentMode?: AttachmentMode;
   createdAt: string;
   updatedAt: string;
 }

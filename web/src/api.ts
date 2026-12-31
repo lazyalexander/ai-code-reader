@@ -1,7 +1,10 @@
+import { consumeSseReadable } from './helpers';
 import type {
   AgyStreamEvent,
   Annotation,
   AnnotationOverlayFile,
+  AppSettings,
+  AttachmentMode,
   Diagram,
   DiagramKind,
   FileGuide,
@@ -13,6 +16,7 @@ import type {
   OverlayLayer,
   PlanStep,
   Project,
+  ProjectAttachmentFile,
   ProjectBundle,
   ReaderContext,
   ReadingTrailEntry,
@@ -21,6 +25,7 @@ import type {
   StepStatus,
   TrailSource,
   TreeEntry,
+  WorkspaceRepo,
 } from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -49,35 +54,50 @@ async function readSsePost<T>(
     throw new Error(errBody.error || `HTTP ${res.status}`);
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const chunks = buffer.split('\n\n');
-    buffer = chunks.pop() || '';
-    for (const chunk of chunks) {
-      const line = chunk.split('\n').find((l) => l.startsWith('data: '));
-      if (!line) continue;
-      try {
-        onEvent(JSON.parse(line.slice(6)) as T);
-      } catch {
-        // ignore malformed SSE chunk
-      }
-    }
-  }
+  return consumeSseReadable<T>(res.body, onEvent);
 }
 
 export type ExplainPreset = 'explain' | 'why' | 'callers' | 'dataflow' | 'custom';
 export type ExplainStreamEvent = AgyStreamEvent & { cached?: boolean };
 
 export const api = {
+  getSettings(): Promise<{ settings: AppSettings }> {
+    return requestJson('/api/settings');
+  },
+
+  updateSettings(patch: Partial<AppSettings>): Promise<{ settings: AppSettings }> {
+    return requestJson('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  },
+
+  getWorkspaceRepos(): Promise<{ workspaceRoots: string[]; repos: WorkspaceRepo[] }> {
+    return requestJson('/api/workspace-repos');
+  },
+
   listProjects(): Promise<{ projects: Project[] }> {
     return requestJson('/api/projects');
+  },
+
+  updateProjectSettings(
+    projectId: string,
+    patch: { attachmentMode: AttachmentMode; addGitExclude?: boolean }
+  ): Promise<{ project: Project; attachmentMode: AttachmentMode; attachmentDir: string }> {
+    return requestJson(`/api/projects/${projectId}/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  },
+
+  getProjectAttachments(projectId: string): Promise<{
+    attachmentMode: AttachmentMode;
+    attachmentDir: string;
+    files: ProjectAttachmentFile[];
+  }> {
+    return requestJson(`/api/projects/${projectId}/attachments`);
   },
 
   openProject(rootPath: string, name?: string): Promise<ProjectBundle> {
@@ -252,6 +272,14 @@ export const api = {
     const res = await fetch(`/api/plans/${planId}/export`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
+  },
+
+  savePlanAttachment(planId: string): Promise<{ filePath: string; attachmentDir: string }> {
+    return requestJson(`/api/plans/${planId}/save-attachment`, { method: 'POST' });
+  },
+
+  saveDiagramAttachment(diagramId: string): Promise<{ filePath: string; attachmentDir: string }> {
+    return requestJson(`/api/diagrams/${diagramId}/save-attachment`, { method: 'POST' });
   },
 
   async askStream(

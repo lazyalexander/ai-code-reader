@@ -306,7 +306,9 @@ textarea {
   top: 46px;
   left: 160px;
   z-index: 80;
-  width: min(460px, calc(100vw - 32px));
+  width: min(520px, calc(100vw - 32px));
+  max-height: 75vh;
+  overflow-y: auto;
   padding: 12px;
   border-radius: 10px;
   background: rgba(16, 22, 33, 0.96);

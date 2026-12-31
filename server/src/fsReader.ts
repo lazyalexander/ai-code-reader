@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GitHeadInfo } from './types.js';
+import type { GitHeadInfo, Project, ProjectAttachmentFile, WorkspaceRepo } from './types.js';
 
 export type { GitHeadInfo };
 
@@ -27,10 +27,23 @@ export interface TreeEntry {
   children?: TreeEntry[];
 }
 
+function findRgBin(): string {
+  if (process.env.RG_BIN && fs.existsSync(process.env.RG_BIN)) return process.env.RG_BIN;
+  for (const p of ['/opt/homebrew/bin/rg', '/usr/local/bin/rg', '/usr/bin/rg']) {
+    if (fs.existsSync(p)) return p;
+  }
+  return 'rg';
+}
+
 export function resolveSafePath(rootPath: string, relPath = ''): string {
   const root = path.resolve(rootPath);
-  const cleaned = relPath.replace(/^\/+/, '');
-  const target = path.resolve(root, cleaned);
+  let target: string;
+  if (path.isAbsolute(relPath)) {
+    target = path.resolve(relPath);
+  } else {
+    const cleaned = relPath.replace(/^\/+/, '');
+    target = path.resolve(root, cleaned);
+  }
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error(`Path escapes project root: ${relPath}`);
   }
@@ -87,7 +100,7 @@ export function listAllFiles(rootPath: string, limit = 25000): string[] {
   if (!fs.existsSync(root)) return [];
 
   const rg = spawnSync(
-    'rg',
+    findRgBin(),
     [
       '--files',
       '-g', '!.git',
@@ -149,7 +162,8 @@ export function readFileSlice(
   startLine?: number,
   endLine?: number
 ): { path: string; totalLines: number; startLine: number; endLine: number; content: string } {
-  const absPath = resolveSafePath(rootPath, relPath);
+  const normalized = normalizeRelPath(rootPath, relPath);
+  const absPath = resolveSafePath(rootPath, normalized);
   const stat = fs.statSync(absPath);
   if (!stat.isFile()) {
     throw new Error(`Not a file: ${relPath}`);
@@ -157,17 +171,27 @@ export function readFileSlice(
   if (stat.size > 2 * 1024 * 1024) {
     throw new Error(`File too large (>2MB): ${relPath}`);
   }
+  if (startLine !== undefined && (!Number.isFinite(startLine) || startLine < 1)) {
+    throw new Error(`Invalid startLine: ${startLine}`);
+  }
+  if (endLine !== undefined && (!Number.isFinite(endLine) || endLine < 1)) {
+    throw new Error(`Invalid endLine: ${endLine}`);
+  }
 
-  const raw = fs.readFileSync(absPath, 'utf8');
+  const buf = fs.readFileSync(absPath);
+  if (buf.subarray(0, 8192).includes(0)) {
+    throw new Error(`Binary file cannot be read as text: ${normalized}`);
+  }
+  const raw = buf.toString('utf8');
   const lines = raw.split(/\r?\n/);
   const totalLines = lines.length;
 
-  const s = Math.max(1, startLine ?? 1);
-  const e = Math.min(totalLines, endLine ?? totalLines);
-  const sliced = lines.slice(s - 1, e).join('\n');
+  const s = Math.max(1, Math.floor(startLine ?? 1));
+  const e = Math.min(totalLines, Math.floor(endLine ?? totalLines));
+  const sliced = s <= e ? lines.slice(s - 1, e).join('\n') : '';
 
   return {
-    path: relPath,
+    path: normalized,
     totalLines,
     startLine: s,
     endLine: e,
@@ -185,7 +209,9 @@ export function readFileAtCommit(
     throw new Error(`Invalid git commit ref: ${commit}`);
   }
   const normalized = normalizeRelPath(rootPath, relPath);
-  resolveSafePath(rootPath, normalized);
+  if (!normalized || normalized === '..' || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
+    throw new Error(`Path escapes project root: ${relPath}`);
+  }
 
   const res = spawnSync(
     'git',
@@ -224,8 +250,8 @@ export function searchRepo(rootPath: string, query: string, limit = 50): SearchM
   if (!query.trim()) return [];
 
   const rg = spawnSync(
-    'rg',
-    ['--line-number', '--no-heading', '--max-count', '5', '--color', 'never', query, root],
+    findRgBin(),
+    ['--line-number', '--no-heading', '--max-count', '5', '--color', 'never', '--', query, root],
     { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
   );
 
@@ -261,9 +287,11 @@ export function normalizeRelPath(rootPath: string, p: string): string {
   let s = p.trim().replace(/^file:\/\//, '');
   s = s.replace(/#L\d+.*$/, '');
   if (path.isAbsolute(s)) {
-    return path.relative(root, s).split(path.sep).join('/');
+    s = path.relative(root, s).split(path.sep).join('/');
   }
-  return s.replace(/^\.\//, '').replace(/^\/+/, '');
+  const cleaned = s.replace(/\\/g, '/').replace(/^\/+/, '');
+  const collapsed = path.posix.normalize(cleaned);
+  return collapsed === '.' ? '' : collapsed;
 }
 
 export type RangeCheck =
@@ -273,7 +301,7 @@ export type RangeCheck =
 function suggestSimilar(rootPath: string, relPath: string): string[] {
   const base = path.basename(relPath);
   if (!base) return [];
-  const rg = spawnSync('rg', ['--files', '--glob', `**/${base}`, path.resolve(rootPath)], {
+  const rg = spawnSync(findRgBin(), ['--files', '--glob', `**/${base}`, path.resolve(rootPath)], {
     encoding: 'utf8',
     maxBuffer: 1024 * 1024,
   });
@@ -599,3 +627,123 @@ export function reanchorSnippet(
 
   return { status: 'stale', startLine: clampedStart, endLine: clampedEnd };
 }
+
+/** Scans configured workspace root directories (depth <= 2) for Git repositories. */
+export function scanWorkspaceRepos(workspaceRoots: string[], maxDepth = 2): WorkspaceRepo[] {
+  const seen = new Set<string>();
+  const repos: WorkspaceRepo[] = [];
+
+  const walk = (dir: string, workspaceRoot: string, depth: number) => {
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) return;
+    if (fs.existsSync(path.join(resolved, '.git'))) {
+      seen.add(resolved);
+      const info = getGitHeadInfo(resolved);
+      repos.push({
+        name: path.basename(resolved),
+        rootPath: resolved,
+        workspaceRoot,
+        branch: info.branch,
+        commit: info.commit,
+        openedProjectId: null,
+      });
+      return;
+    }
+    if (depth >= maxDepth) return;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(resolved, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (!d.isDirectory()) continue;
+      if (d.name.startsWith('.') || IGNORED_DIRS.has(d.name)) continue;
+      walk(path.join(resolved, d.name), workspaceRoot, depth + 1);
+    }
+  };
+
+  for (const root of workspaceRoots) {
+    const resolvedRoot = path.resolve(root);
+    if (!fs.existsSync(resolvedRoot)) continue;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(resolvedRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const d of dirents) {
+      if (!d.isDirectory()) continue;
+      if (d.name.startsWith('.') || IGNORED_DIRS.has(d.name)) continue;
+      walk(path.join(resolvedRoot, d.name), resolvedRoot, 1);
+    }
+  }
+
+  return repos.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Resolves the storage directory for a project's exported attachments (external bucket or <repo>/.codereader). */
+export function resolveProjectAttachmentDir(
+  project: Pick<Project, 'id' | 'name' | 'rootPath' | 'attachmentMode'>,
+  attachmentsRoot: string
+): string {
+  if (project.attachmentMode === 'repo_local' && !project.rootPath.startsWith('github://')) {
+    return path.join(path.resolve(project.rootPath), '.codereader');
+  }
+  const baseRoot = path.resolve(attachmentsRoot);
+  const slug =
+    project.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_').replace(/^_+|_+$/g, '') || 'project';
+  const dir = path.resolve(baseRoot, `${slug}-${project.id.slice(0, 8)}`);
+  if (!dir.startsWith(baseRoot + path.sep)) {
+    throw new Error('Invalid project attachment directory');
+  }
+  return dir;
+}
+
+/** Ensures `<entry>` is excluded locally in `.git/info/exclude` without modifying tracked `.gitignore`. */
+export function ensureGitInfoExclude(repoRoot: string, entry = '.codereader/'): boolean {
+  const infoDir = path.join(path.resolve(repoRoot), '.git', 'info');
+  if (!fs.existsSync(infoDir)) return false;
+  const excludeFile = path.join(infoDir, 'exclude');
+  const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+  const lines = existing.split(/\r?\n/).map((l) => l.trim());
+  if (lines.includes(entry) || lines.includes(entry.replace(/\/$/, ''))) {
+    return false;
+  }
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  fs.writeFileSync(excludeFile, `${existing}${prefix}${entry}\n`, 'utf8');
+  return true;
+}
+
+export function listAttachmentFiles(attachmentDir: string): ProjectAttachmentFile[] {
+  const categories: Array<'overlays' | 'plans' | 'diagrams'> = ['overlays', 'plans', 'diagrams'];
+  const out: ProjectAttachmentFile[] = [];
+  for (const cat of categories) {
+    const dir = path.join(attachmentDir, cat);
+    if (!fs.existsSync(dir)) continue;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const d of dirents) {
+      if (!d.isFile()) continue;
+      const abs = path.join(dir, d.name);
+      try {
+        const stat = fs.statSync(abs);
+        out.push({
+          category: cat,
+          name: d.name,
+          filePath: abs,
+          sizeBytes: stat.size,
+          updatedAt: stat.mtime.toISOString(),
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+  }
+  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+

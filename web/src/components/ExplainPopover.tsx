@@ -82,11 +82,16 @@ export function ExplainPopover({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const followUpInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Reset popover turns if user selects a completely different code range while not expanded
-  const selKey = `${selection.filePath}:${selection.startLine}-${selection.endLine}`;
+  // Reset popover turns if user selects a different project or different code range while not expanded
+  const selKey = `${projectId}:${selection.filePath}:${selection.startLine}-${selection.endLine}`;
   const prevSelKeyRef = useRef(selKey);
+  const prevProjectIdRef = useRef(projectId);
   useEffect(() => {
-    if (prevSelKeyRef.current !== selKey && !expanded) {
+    if (prevProjectIdRef.current !== projectId) {
+      prevProjectIdRef.current = projectId;
+      abortRef.current?.abort();
+    }
+    if (prevSelKeyRef.current !== selKey && (!expanded || prevProjectIdRef.current !== projectId)) {
       prevSelKeyRef.current = selKey;
       setTurns([]);
       setError(null);
@@ -95,7 +100,7 @@ export function ExplainPopover({
       setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
       setNoteBody('');
     }
-  }, [selKey, expanded, selection.startLine, selection.endLine]);
+  }, [projectId, selKey, expanded, selection.startLine, selection.endLine]);
 
   useEffect(() => {
     if (noteTriggerSeq && noteTriggerSeq > 0) {
@@ -172,6 +177,7 @@ export function ExplainPopover({
           history: historyPayload.length ? historyPayload : undefined,
         },
         (ev) => {
+          if (abortRef.current !== ac) return;
           if (ev.type === 'step') {
             setStatus(`agy 核实仓库中：${ev.stepType ?? 'step'}`);
           } else if (ev.type === 'delta' && ev.text) {
@@ -188,19 +194,21 @@ export function ExplainPopover({
         ac.signal
       );
 
-      if (finalAnswer.trim()) {
+      if (abortRef.current === ac && finalAnswer.trim()) {
         setTurns((prev) => [...prev, { q: label, a: finalAnswer, cached: isCached }]);
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && abortRef.current === ac) {
         setError((err as Error).message);
       }
     } finally {
-      setLoading(false);
-      setActiveQuestion(null);
-      setStreamingText('');
-      setStatus(null);
-      abortRef.current = null;
+      if (abortRef.current === ac) {
+        setLoading(false);
+        setActiveQuestion(null);
+        setStreamingText('');
+        setStatus(null);
+        abortRef.current = null;
+      }
     }
   };
 

@@ -9,6 +9,6 @@
     "dev:web": "npm --prefix web run dev",
     "build": "npm --prefix server run build && npm --prefix web run build",
     "typecheck": "npm --prefix server run typecheck && npm --prefix web run typecheck",
-    "test": "npm --prefix server test"
+    "test": "npm --prefix server test && server/node_modules/.bin/tsx --test web/src/helpers.test.ts"
   }
 }

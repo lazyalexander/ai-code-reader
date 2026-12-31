@@ -5,9 +5,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { ReaderDatabase } from './db.js';
-import { hashSnippet } from './db.js';
+import { currentCommit, hashSnippet } from './db.js';
 import { eventBus } from './events.js';
-import { readFileSlice, validateRange } from './fsReader.js';
+import { getGitHeadInfo, normalizeRelPath, readFileSlice, validateRange } from './fsReader.js';
+import { isGitHubVirtualPath } from './githubReader.js';
 import { hydrateFileMetadata, type PyDepGraph } from './pyAnalyzer.js';
 
 function jsonText(data: unknown) {
@@ -31,14 +32,19 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
 
   const resolveProject = (projectId?: string, rootPath?: string) => {
     if (projectId) {
-      const p = db.getProject(projectId);
-      if (p) return p;
+      return db.getProject(projectId);
     }
     if (rootPath) {
-      const p = db.getProjectByRootPath(rootPath);
-      if (p) return p;
+      return db.getProjectByRootPath(rootPath);
     }
     return db.getLatestActiveContext()?.project ?? null;
+  };
+
+  const resolveBaseCommit = (project: NonNullable<ReturnType<typeof db.getProject>>) => {
+    if (isGitHubVirtualPath(project.rootPath)) {
+      return project.pinnedCommit;
+    }
+    return currentCommit(project, getGitHeadInfo(project.rootPath).commit);
   };
 
   server.registerTool(
@@ -113,6 +119,7 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
         title,
         topic,
         goal,
+        baseCommit: resolveBaseCommit(project),
         steps: checkedSteps,
       });
       eventBus.emit({ type: 'plan_saved', projectId: project.id, plan });
@@ -233,9 +240,10 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
     async ({ projectId, filePath }) => {
       const project = resolveProject(projectId);
       if (!project) return errorText('No active project found.');
+      const normalizedFile = filePath ? normalizeRelPath(project.rootPath, filePath) : undefined;
       return jsonText({
         projectId: project.id,
-        annotations: db.listAnnotations(project.id, filePath),
+        annotations: db.listAnnotations(project.id, normalizedFile),
       });
     }
   );
@@ -408,6 +416,7 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
         mode,
         entryFile: validated[0]?.filePath ?? null,
         scopePrefix: scopePrefix?.trim() || null,
+        baseCommit: resolveBaseCommit(project),
         matchByTitle: true,
         stats: {
           totalPyFiles: graph?.totalPyFiles ?? items.length,
@@ -490,6 +499,7 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
         mermaidCode: cleanedCode,
         nodeLinks: validatedLinks,
         description: description ?? '',
+        baseCommit: resolveBaseCommit(project),
       });
 
       eventBus.emit({ type: 'diagram_saved', projectId: project.id, diagram });

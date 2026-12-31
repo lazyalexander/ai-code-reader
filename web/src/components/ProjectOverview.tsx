@@ -6,20 +6,24 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  FolderArchive,
   GitCommitHorizontal,
   HelpCircle,
   MessageSquarePlus,
   Network,
+  Save,
   Search,
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
   Annotation,
+  AttachmentMode,
   Diagram,
   FileGuide,
   GitHeadInfo,
   Project,
+  ProjectAttachmentFile,
   QaMessage,
   ReadingPlan,
   ReadingTrailEntry,
@@ -44,6 +48,8 @@ interface ProjectOverviewProps {
   onPinCommit: () => void;
   onAskAboutQuestion: (payload: AskQuestionPayload) => void;
   onMarkQuestionDone: (kind: 'plan' | 'guide', id: string) => void;
+  onProjectUpdated?: (project: Project) => void;
+  onNotify?: (msg: string) => void;
 }
 
 export function ProjectOverview({
@@ -63,6 +69,8 @@ export function ProjectOverview({
   onPinCommit,
   onAskAboutQuestion,
   onMarkQuestionDone,
+  onProjectUpdated,
+  onNotify,
 }: ProjectOverviewProps) {
   const allSteps = [
     ...plans.flatMap((p) =>
@@ -125,6 +133,83 @@ export function ProjectOverview({
     qaMessages.length,
     diagrams.length,
   ]);
+
+  const [attachmentInfo, setAttachmentInfo] = useState<{
+    attachmentMode: AttachmentMode;
+    attachmentDir: string;
+    files: ProjectAttachmentFile[];
+  } | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+
+  const refreshAttachments = () => {
+    api
+      .getProjectAttachments(project.id)
+      .then((res) => setAttachmentInfo(res))
+      .catch(() => setAttachmentInfo(null));
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getProjectAttachments(project.id)
+      .then((res) => {
+        if (!cancelled) setAttachmentInfo(res);
+      })
+      .catch(() => {
+        if (!cancelled) setAttachmentInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, project.attachmentMode, plans.length, diagrams.length]);
+
+  const handleAttachmentModeChange = async (mode: AttachmentMode) => {
+    if (attachmentBusy || mode === (attachmentInfo?.attachmentMode ?? project.attachmentMode ?? 'external')) return;
+    setAttachmentBusy(true);
+    try {
+      const res = await api.updateProjectSettings(project.id, {
+        attachmentMode: mode,
+        addGitExclude: true,
+      });
+      onProjectUpdated?.(res.project);
+      refreshAttachments();
+      onNotify?.(
+        mode === 'repo_local'
+          ? `已切换至项目内 .codereader/（已自动配置 .git/info/exclude）`
+          : `已切换至外置按项目分目录（源码保持完全只读）`
+      );
+    } catch (err) {
+      onNotify?.((err as Error).message);
+    } finally {
+      setAttachmentBusy(false);
+    }
+  };
+
+  const handleArchiveAllAttachments = async () => {
+    if (attachmentBusy) return;
+    setAttachmentBusy(true);
+    try {
+      let savedCount = 0;
+      for (const p of plans) {
+        await api.savePlanAttachment(p.id);
+        savedCount++;
+      }
+      for (const d of diagrams) {
+        await api.saveDiagramAttachment(d.id);
+        savedCount++;
+      }
+      refreshAttachments();
+      onNotify?.(
+        savedCount > 0
+          ? `已归档 ${savedCount} 份计划/图表到项目附件目录`
+          : '当前暂无可归档的计划或图表'
+      );
+    } catch (err) {
+      onNotify?.((err as Error).message);
+    } finally {
+      setAttachmentBusy(false);
+    }
+  };
 
   return (
     <div className="overview-page">
@@ -570,6 +655,79 @@ export function ProjectOverview({
             )}
           </div>
         </div>
+
+        {/* Project Attachments & Storage Mode */}
+        {attachmentInfo && (
+          <div className="overview-section">
+            <div className="overview-section-title">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <FolderArchive size={14} color="var(--accent)" />
+                项目附件与存储策略
+              </span>
+              <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn ${attachmentInfo.attachmentMode === 'external' ? 'btn-primary' : ''}`}
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  disabled={attachmentBusy}
+                  onClick={() => void handleAttachmentModeChange('external')}
+                  title="默认推荐：统一放在 ~/.codereader/projects/<项目>/，不污染上游源码 Git 状态"
+                >
+                  外置分目录（推荐）
+                </button>
+                {!project.rootPath.startsWith('github://') && (
+                  <button
+                    type="button"
+                    className={`btn ${attachmentInfo.attachmentMode === 'repo_local' ? 'btn-primary' : ''}`}
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    disabled={attachmentBusy}
+                    onClick={() => void handleAttachmentModeChange('repo_local')}
+                    title="存放在该项目目录下 .codereader/，并自动加入 .git/info/exclude"
+                  >
+                    项目内 .codereader/
+                  </button>
+                )}
+                {(plans.length > 0 || diagrams.length > 0) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    disabled={attachmentBusy}
+                    onClick={() => void handleArchiveAllAttachments()}
+                    title="将已生成的阅读计划与图表导出归档到当前附件目录"
+                  >
+                    <Save size={11} />
+                    归档计划与图表
+                  </button>
+                )}
+              </div>
+            </div>
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+              附件目录：{attachmentInfo.attachmentDir}
+            </div>
+            {attachmentInfo.files.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                暂无已保存的附件文件。导出伴读层（Overlay）或点击「归档计划与图表」后将保存在此目录。
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {attachmentInfo.files.slice(0, 8).map((f) => (
+                  <div key={f.filePath} className="overview-item-row" style={{ padding: '5px 9px' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span className="badge">{f.category}</span>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text)' }}>
+                        {f.name}
+                      </span>
+                    </span>
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      {(f.sizeBytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

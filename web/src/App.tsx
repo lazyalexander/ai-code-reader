@@ -1,6 +1,7 @@
 import {
   BookOpen,
   Compass,
+  ExternalLink,
   FolderGit2,
   FolderPlus,
   GitCommitHorizontal,
@@ -10,7 +11,10 @@ import {
   LockOpen,
   PanelLeft,
   PanelRight,
+  Plus,
+  RefreshCw,
   Search as SearchIcon,
+  Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -27,6 +31,15 @@ import { QuickOpenModal } from './components/QuickOpenModal';
 import { ReferencesTray } from './components/ReferencesTray';
 import { SearchPanel } from './components/SearchPanel';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import {
+  buildWindowUrlSearch,
+  filterEnabledOverlayAnnotations,
+  isEditableTarget,
+  loadWindowSessionState,
+  parseWindowUrlSearch,
+  saveWindowSessionState,
+  type WindowUrlState,
+} from './helpers';
 import {
   addCustomModel,
   loadCustomModels,
@@ -50,12 +63,14 @@ import type {
   OverlayLayer,
   PlanStep,
   Project,
+  ProjectBundle,
   QaMessage,
   ReadingPlan,
   ReadingTrailEntry,
   ServerLiveEvent,
   StepStatus,
   TrailSource,
+  WorkspaceRepo,
 } from './types';
 
 interface ToastNotice {
@@ -79,15 +94,28 @@ export function App() {
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(() => {
-    const saved = Number(localStorage.getItem('codereader.leftWidth'));
-    return Number.isFinite(saved) && saved >= 220 && saved <= 520 ? saved : 310;
+    try {
+      const saved = Number(localStorage.getItem('codereader.leftWidth'));
+      return Number.isFinite(saved) && saved >= 220 && saved <= 520 ? saved : 310;
+    } catch {
+      return 310;
+    }
   });
   const [rightWidth, setRightWidth] = useState(() => {
-    const saved = Number(localStorage.getItem('codereader.rightWidth'));
-    return Number.isFinite(saved) && saved >= 280 && saved <= 680 ? saved : 380;
+    try {
+      const saved = Number(localStorage.getItem('codereader.rightWidth'));
+      return Number.isFinite(saved) && saved >= 280 && saved <= 680 ? saved : 380;
+    } catch {
+      return 380;
+    }
   });
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
   const [showRepoPopover, setShowRepoPopover] = useState(false);
+  const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
+  const [workspaceRepos, setWorkspaceRepos] = useState<WorkspaceRepo[]>([]);
+  const [newRootInput, setNewRootInput] = useState('');
+  const [scanningRepos, setScanningRepos] = useState(false);
+  const windowSyncReadyRef = useRef(false);
 
   const [openFiles, setOpenFiles] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -102,6 +130,15 @@ export function App() {
     stack: Array<{ filePath: string; line: number; column: number }>;
     index: number;
   }>({ stack: [], index: -1 });
+  const navStateRef = useRef(navState);
+  navStateRef.current = navState;
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
+  const activeFileRef = useRef<string | null>(null);
+  activeFileRef.current = activeFile;
+  const projectReqSeqRef = useRef(0);
+  const fileReqSeqRef = useRef(0);
+  const filesReqSeqRef = useRef(0);
   const [refsState, setRefsState] = useState<{
     open: boolean;
     title: string;
@@ -153,15 +190,22 @@ export function App() {
   }, []);
 
   const loadRepoFiles = useCallback(async (projectId: string) => {
+    const reqSeq = ++filesReqSeqRef.current;
     setRepoFiles([]);
     setRepoFilesLoading(true);
     try {
       const res = await api.listFiles(projectId);
-      setRepoFiles(res.files);
+      if (filesReqSeqRef.current === reqSeq && activeProjectIdRef.current === projectId) {
+        setRepoFiles(res.files);
+      }
     } catch {
-      setRepoFiles([]);
+      if (filesReqSeqRef.current === reqSeq && activeProjectIdRef.current === projectId) {
+        setRepoFiles([]);
+      }
     } finally {
-      setRepoFilesLoading(false);
+      if (filesReqSeqRef.current === reqSeq) {
+        setRepoFilesLoading(false);
+      }
     }
   }, []);
 
@@ -188,11 +232,46 @@ export function App() {
   plansRef.current = plans;
   const planSavedDuringGenRef = useRef(false);
   const [annotating, setAnnotating] = useState(false);
+  const annotateAbortRef = useRef<AbortController | null>(null);
+  const enrichAbortRef = useRef<AbortController | null>(null);
+  const topicAbortRef = useRef<AbortController | null>(null);
+  const diagramAbortRef = useRef<AbortController | null>(null);
   const [asking, setAsking] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
   const askAbortRef = useRef<AbortController | null>(null);
   const contextSyncTimerRef = useRef<number | null>(null);
+
+  const abortInFlightStreams = useCallback(() => {
+    planAbortRef.current?.abort();
+    planAbortRef.current = null;
+    askAbortRef.current?.abort();
+    askAbortRef.current = null;
+    annotateAbortRef.current?.abort();
+    annotateAbortRef.current = null;
+    enrichAbortRef.current?.abort();
+    enrichAbortRef.current = null;
+    topicAbortRef.current?.abort();
+    topicAbortRef.current = null;
+    diagramAbortRef.current?.abort();
+    diagramAbortRef.current = null;
+    if (contextSyncTimerRef.current) {
+      window.clearTimeout(contextSyncTimerRef.current);
+      contextSyncTimerRef.current = null;
+    }
+    setGeneratingPlan(false);
+    setPlanStatus(null);
+    setPlanStreamText('');
+    setAsking(false);
+    setStreamingText('');
+    setStreamingStatus(null);
+    setAnnotating(false);
+    setEnrichingGuide(false);
+    setComputingTopicGuide(false);
+    setTopicGuideStatus(null);
+    setGeneratingDiagram(false);
+    setDiagramStatus(null);
+  }, []);
 
   const triggerFocus = useCallback((line: number, column = 1) => {
     focusSeqRef.current += 1;
@@ -221,18 +300,24 @@ export function App() {
       trailSource: TrailSource = 'file_tree',
       commitOverride?: string | null
     ) => {
+      const reqSeq = ++fileReqSeqRef.current;
       try {
         const targetCommit = commitOverride !== undefined ? commitOverride : viewCommitRef.current;
         const res = await api.getFile(projectId, filePath, targetCommit);
+        if (fileReqSeqRef.current !== reqSeq || activeProjectIdRef.current !== projectId) return;
+        const resolvedPath = res.file.path || filePath;
         setShowOverview(false);
-        setActiveFile(filePath);
+        if (activeFileRef.current !== resolvedPath) {
+          setSelection(null);
+        }
+        setActiveFile(resolvedPath);
         setOpenFiles((prev) =>
-          prev.includes(filePath) ? prev : [...prev, filePath].slice(-12)
+          prev.includes(resolvedPath) ? prev : [...prev, resolvedPath].slice(-12)
         );
         setFileContent(res.file.content);
         // Merge re-anchored annotations (with anchorStatus) back into state
         setAnnotations((prev) => {
-          const others = prev.filter((a) => a.filePath !== filePath);
+          const others = prev.filter((a) => a.filePath !== resolvedPath);
           return [...others, ...res.annotations];
         });
         if (line !== undefined) {
@@ -243,7 +328,7 @@ export function App() {
         setErrorBanner(null);
 
         if (recordHistory) {
-          const entry = { filePath, line: line ?? 1, column: column ?? 1 };
+          const entry = { filePath: resolvedPath, line: line ?? 1, column: column ?? 1 };
           setNavState((prev) => {
             const sliced = prev.stack.slice(0, prev.index + 1);
             const last = sliced[sliced.length - 1];
@@ -253,12 +338,16 @@ export function App() {
             const nextStack = [...sliced, entry].slice(-50);
             return { stack: nextStack, index: nextStack.length - 1 };
           });
-          void recordTrail(projectId, filePath, line ?? 1, trailSource);
+          void recordTrail(projectId, resolvedPath, line ?? 1, trailSource);
         }
 
-        await api.updateContext(projectId, { activeFile: filePath }).catch(() => {});
+        if (document.hasFocus()) {
+          await api.updateContext(projectId, { activeFile: resolvedPath }).catch(() => {});
+        }
       } catch (err) {
-        setErrorBanner((err as Error).message);
+        if (fileReqSeqRef.current === reqSeq && activeProjectIdRef.current === projectId) {
+          setErrorBanner((err as Error).message);
+        }
       }
     },
     [triggerFocus, recordTrail]
@@ -289,12 +378,27 @@ export function App() {
     };
   }, [activeProject, activeFile]);
 
-  const openProjectById = useCallback(
-    async (projectId: string) => {
-      const bundle = await api.getProject(projectId);
+  const applyProjectBundle = useCallback(
+    async (bundle: ProjectBundle, reqSeq: number, urlOverride?: WindowUrlState) => {
+      abortInFlightStreams();
+      fileReqSeqRef.current += 1;
+      activeProjectIdRef.current = bundle.project.id;
+
+      const sessionState = loadWindowSessionState(window.sessionStorage);
+      const sessionMem = sessionState.byProject[bundle.project.id];
+      const restoredTabs = sessionMem?.openFiles ?? [];
+
       setActiveProject(bundle.project);
       setRepoPathInput(bundle.project.rootPath);
-      setOpenFiles([]);
+      setShowRepoPopover(false);
+      setOpenFiles(restoredTabs);
+      setActiveFile(null);
+      setFileContent('');
+      setFocusTarget(null);
+      setSelection(null);
+      setExportWarning(null);
+      setDraftPrompt(null);
+      setSuggestedEntries([]);
       setNavState({ stack: [], index: -1 });
       setRefsState({ open: false, title: '', locations: [], loading: false });
       setNoticeBanner(null);
@@ -307,47 +411,182 @@ export function App() {
       setTrail(bundle.trail ?? []);
       setAnnotations(bundle.annotations);
       setOverlays(bundle.overlays ?? []);
-      setViewCommit(null);
       setQaMessages(bundle.qaMessages);
-      setActiveStepId(bundle.context?.activeStepId ?? null);
-      if (bundle.plans.length > 0) {
-        setActiveRouteKey(`plan:${bundle.plans[0].id}`);
-      } else if ((bundle.fileGuides ?? []).length > 0) {
-        setActiveRouteKey(`guide:${bundle.fileGuides[0].id}`);
-      } else {
-        setActiveRouteKey('');
-      }
+
+      const defaultRouteKey =
+        bundle.plans.length > 0
+          ? `plan:${bundle.plans[0].id}`
+          : (bundle.fileGuides ?? []).length > 0
+          ? `guide:${bundle.fileGuides[0].id}`
+          : '';
+      setActiveRouteKey(sessionMem?.activeRouteKey ?? defaultRouteKey);
+      setActiveStepId(
+        sessionMem?.activeStepId !== undefined
+          ? sessionMem.activeStepId
+          : bundle.context?.activeStepId ?? null
+      );
 
       api
         .getFileGuides(bundle.project.id)
-        .then((res) => setSuggestedEntries(res.suggestedEntries))
+        .then((res) => {
+          if (activeProjectIdRef.current === bundle.project.id) {
+            setSuggestedEntries(res.suggestedEntries);
+          }
+        })
         .catch(() => {});
       void loadRepoFiles(bundle.project.id);
 
-      const initialFile = bundle.context?.activeFile;
-      if (initialFile) {
-        await loadFile(bundle.project.id, initialFile, bundle.context?.startLine ?? undefined);
-      } else {
-        setActiveFile(null);
-        setFileContent('');
+      const targetCommit = urlOverride?.filePath
+        ? urlOverride.commit ?? null
+        : urlOverride?.overview
+        ? null
+        : sessionMem?.viewCommit ?? null;
+      setViewCommit(targetCommit);
+
+      if (urlOverride?.overview) {
+        setShowOverview(true);
+      } else if (urlOverride?.filePath) {
+        await loadFile(
+          bundle.project.id,
+          urlOverride.filePath,
+          urlOverride.line,
+          1,
+          true,
+          'file_tree',
+          targetCommit
+        );
+      } else if (sessionMem?.showOverview) {
+        setShowOverview(true);
+      } else if (sessionMem?.activeFile) {
+        await loadFile(
+          bundle.project.id,
+          sessionMem.activeFile,
+          sessionMem.focusLine,
+          1,
+          true,
+          'file_tree',
+          targetCommit
+        );
+      } else if (bundle.context?.activeFile) {
+        await loadFile(
+          bundle.project.id,
+          bundle.context.activeFile,
+          bundle.context?.startLine ?? undefined,
+          1,
+          true,
+          'file_tree',
+          null
+        );
+      } else if (projectReqSeqRef.current === reqSeq) {
         setShowOverview(true);
       }
+
+      if (projectReqSeqRef.current === reqSeq) {
+        windowSyncReadyRef.current = true;
+      }
     },
-    [loadFile, loadRepoFiles]
+    [abortInFlightStreams, loadFile, loadRepoFiles]
   );
 
-  // Initial load of saved projects
+  const openProjectById = useCallback(
+    async (projectId: string, urlOverride?: WindowUrlState) => {
+      const reqSeq = ++projectReqSeqRef.current;
+      const bundle = await api.getProject(projectId);
+      if (projectReqSeqRef.current !== reqSeq) return;
+      await applyProjectBundle(bundle, reqSeq, urlOverride);
+    },
+    [applyProjectBundle]
+  );
+
+  const refreshWorkspaceRepos = useCallback(async () => {
+    setScanningRepos(true);
+    try {
+      const res = await api.getWorkspaceRepos();
+      setWorkspaceRoots(res.workspaceRoots);
+      setWorkspaceRepos(res.repos);
+    } catch {
+      // ignore non-blocking workspace scan error
+    } finally {
+      setScanningRepos(false);
+    }
+  }, []);
+
+  // Initial load: restore window-specific project & file from URL query -> sessionStorage -> server default
   useEffect(() => {
+    const urlState = parseWindowUrlSearch(window.location.search);
+    const winSession = loadWindowSessionState(window.sessionStorage);
+    void refreshWorkspaceRepos();
     api
       .listProjects()
       .then(async (res) => {
         setProjects(res.projects);
-        if (res.projects.length > 0) {
-          await openProjectById(res.projects[0].id);
+        const targetId =
+          (urlState.projectId && res.projects.some((p) => p.id === urlState.projectId)
+            ? urlState.projectId
+            : undefined) ??
+          (winSession.activeProjectId &&
+          res.projects.some((p) => p.id === winSession.activeProjectId)
+            ? winSession.activeProjectId
+            : undefined) ??
+          res.projects[0]?.id;
+
+        if (targetId) {
+          await openProjectById(targetId, urlState);
+        } else {
+          windowSyncReadyRef.current = true;
         }
       })
-      .catch((err: Error) => setErrorBanner(err.message));
-  }, [openProjectById]);
+      .catch((err: Error) => {
+        windowSyncReadyRef.current = true;
+        setErrorBanner(err.message);
+      });
+  }, [openProjectById, refreshWorkspaceRepos]);
+
+  // Keep current window URL, sessionStorage, and tab title synced independently across windows
+  useEffect(() => {
+    if (!windowSyncReadyRef.current || !activeProject) return;
+    const nextSearch = buildWindowUrlSearch({
+      projectId: activeProject.id,
+      filePath: showOverview ? undefined : activeFile ?? undefined,
+      line: showOverview ? undefined : focusTarget?.line,
+      commit: showOverview ? undefined : viewCommit ?? undefined,
+      overview: showOverview ? true : undefined,
+    });
+    const nextUrl = `${window.location.pathname}${nextSearch}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+    const prev = loadWindowSessionState(window.sessionStorage);
+    saveWindowSessionState(window.sessionStorage, {
+      activeProjectId: activeProject.id,
+      byProject: {
+        ...prev.byProject,
+        [activeProject.id]: {
+          openFiles,
+          activeFile,
+          showOverview,
+          viewCommit,
+          focusLine: focusTarget?.line,
+          activeRouteKey,
+          activeStepId,
+        },
+      },
+    });
+    const shortFile = activeFile ? activeFile.split('/').pop() : null;
+    document.title =
+      shortFile && !showOverview
+        ? `${shortFile} · ${activeProject.name} — AI Code Reader`
+        : `${activeProject.name} — AI Code Reader`;
+  }, [
+    activeProject,
+    activeFile,
+    focusTarget?.line,
+    viewCommit,
+    showOverview,
+    openFiles,
+    activeRouteKey,
+    activeStepId,
+  ]);
 
   // Live SSE sync for MCP & REST changes
   useEffect(() => {
@@ -429,6 +668,7 @@ export function App() {
           setDiagrams((prev) => prev.filter((d) => d.id !== ev.diagramId));
         } else if (ev.type === 'overlays_changed') {
           setOverlays(ev.overlays);
+          setAnnotations((prev) => filterEnabledOverlayAnnotations(prev, ev.overlays));
         }
       } catch {
         // ignore malformed event
@@ -450,6 +690,7 @@ export function App() {
         window.clearTimeout(contextSyncTimerRef.current);
       }
       contextSyncTimerRef.current = window.setTimeout(() => {
+        if (!document.hasFocus()) return;
         void api
           .updateContext(activeProject.id, {
             activeFile: sel?.filePath ?? activeFile,
@@ -463,51 +704,89 @@ export function App() {
     [activeProject, activeFile]
   );
 
-  const handleOpenRepo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = repoPathInput.trim();
+  const openRepoByPath = async (targetPath: string) => {
+    const trimmed = targetPath.trim();
     if (!trimmed) return;
+    const reqSeq = ++projectReqSeqRef.current;
     try {
       setErrorBanner(null);
       const bundle = await api.openProject(trimmed);
-      setActiveProject(bundle.project);
-      setShowRepoPopover(false);
-      setOpenFiles([]);
-      setNavState({ stack: [], index: -1 });
-      setRefsState({ open: false, title: '', locations: [], loading: false });
-      setNoticeBanner(null);
-      setPlans(bundle.plans);
-      setFileGuides(bundle.fileGuides ?? []);
-      setDiagrams(bundle.diagrams ?? []);
-      setGitInfo(bundle.gitInfo ?? null);
-      setCommitChanged(!!bundle.commitChanged);
-      setTrail(bundle.trail ?? []);
-      setAnnotations(bundle.annotations);
-      setOverlays(bundle.overlays ?? []);
-      setViewCommit(null);
-      setQaMessages(bundle.qaMessages);
-      if (bundle.plans.length > 0) {
-        setActiveRouteKey(`plan:${bundle.plans[0].id}`);
-      } else if ((bundle.fileGuides ?? []).length > 0) {
-        setActiveRouteKey(`guide:${bundle.fileGuides[0].id}`);
-      } else {
-        setActiveRouteKey('');
+      if (projectReqSeqRef.current !== reqSeq) return;
+      const list = await api.listProjects();
+      if (projectReqSeqRef.current !== reqSeq) return;
+      setProjects(list.projects);
+      await applyProjectBundle(bundle, reqSeq);
+      void refreshWorkspaceRepos();
+    } catch (err) {
+      if (projectReqSeqRef.current === reqSeq) {
+        setErrorBanner((err as Error).message);
       }
-      api
-        .getFileGuides(bundle.project.id)
-        .then((res) => setSuggestedEntries(res.suggestedEntries))
-        .catch(() => {});
-      void loadRepoFiles(bundle.project.id);
+    }
+  };
+
+  const handleOpenRepo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await openRepoByPath(repoPathInput);
+  };
+
+  const handleAddWorkspaceRoot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newRootInput.trim();
+    if (!trimmed) return;
+    try {
+      const res = await api.updateSettings({
+        workspaceRoots: [...workspaceRoots, trimmed],
+      });
+      setWorkspaceRoots(res.settings.workspaceRoots);
+      setNewRootInput('');
+      await refreshWorkspaceRepos();
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleRemoveWorkspaceRoot = async (rootToRemove: string) => {
+    try {
+      const res = await api.updateSettings({
+        workspaceRoots: workspaceRoots.filter((r) => r !== rootToRemove),
+      });
+      setWorkspaceRoots(res.settings.workspaceRoots);
+      await refreshWorkspaceRepos();
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleOpenInNewWindow = async (opts: {
+    projectId?: string | null;
+    rootPath?: string;
+    filePath?: string | null;
+    line?: number;
+    commit?: string | null;
+  }) => {
+    if (opts.projectId) {
+      const qs = buildWindowUrlSearch({
+        projectId: opts.projectId,
+        filePath: opts.filePath ?? undefined,
+        line: opts.line,
+        commit: opts.commit ?? undefined,
+      });
+      window.open(`${window.location.pathname}${qs}`, '_blank');
+      return;
+    }
+    if (!opts.rootPath) return;
+    const win = window.open('about:blank', '_blank');
+    try {
+      const bundle = await api.openProject(opts.rootPath);
       const list = await api.listProjects();
       setProjects(list.projects);
-      if (bundle.context?.activeFile) {
-        await loadFile(bundle.project.id, bundle.context.activeFile, bundle.context.startLine ?? undefined);
-      } else {
-        setActiveFile(null);
-        setFileContent('');
-        setShowOverview(true);
-      }
+      void refreshWorkspaceRepos();
+      const qs = buildWindowUrlSearch({ projectId: bundle.project.id });
+      const targetUrl = `${window.location.pathname}${qs}`;
+      if (win) win.location.replace(targetUrl);
+      else window.open(targetUrl, '_blank');
     } catch (err) {
+      win?.close();
       setErrorBanner((err as Error).message);
     }
   };
@@ -536,6 +815,7 @@ export function App() {
           model,
         },
         (ev) => {
+          if (planAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setPlanStatus(`执行阶段：${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`);
           } else if (ev.type === 'delta' && ev.text) {
@@ -548,8 +828,9 @@ export function App() {
         ac.signal
       );
 
-      if (!ac.signal.aborted && !hadError) {
+      if (!ac.signal.aborted && !hadError && planAbortRef.current === ac) {
         await new Promise((r) => window.setTimeout(r, 150));
+        if (planAbortRef.current !== ac) return;
         const saved =
           planSavedDuringGenRef.current ||
           plansRef.current.length > prevLen ||
@@ -559,19 +840,24 @@ export function App() {
         }
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && planAbortRef.current === ac) {
         setErrorBanner((err as Error).message);
       }
     } finally {
-      setGeneratingPlan(false);
-      setPlanStatus(null);
-      setPlanStreamText('');
-      planAbortRef.current = null;
+      if (planAbortRef.current === ac) {
+        setGeneratingPlan(false);
+        setPlanStatus(null);
+        setPlanStreamText('');
+        planAbortRef.current = null;
+      }
     }
   };
 
   const handleAnnotateSelection = async (sel: CodeSelection) => {
     if (!activeProject) return;
+    annotateAbortRef.current?.abort();
+    const ac = new AbortController();
+    annotateAbortRef.current = ac;
     setAnnotating(true);
     setErrorBanner(null);
     try {
@@ -589,20 +875,27 @@ export function App() {
           },
         },
         (ev) => {
-          if (ev.type === 'error' && ev.message) {
+          if (annotateAbortRef.current === ac && ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
           }
-        }
+        },
+        ac.signal
       );
     } catch (err) {
-      setErrorBanner((err as Error).message);
+      if ((err as Error).name !== 'AbortError' && annotateAbortRef.current === ac) {
+        setErrorBanner((err as Error).message);
+      }
     } finally {
-      setAnnotating(false);
+      if (annotateAbortRef.current === ac) {
+        setAnnotating(false);
+        annotateAbortRef.current = null;
+      }
     }
   };
 
   const handleAsk = async (question: string) => {
     if (!activeProject) return;
+    askAbortRef.current?.abort();
     const ac = new AbortController();
     askAbortRef.current = ac;
     setAsking(true);
@@ -629,6 +922,7 @@ export function App() {
               },
         },
         (ev) => {
+          if (askAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setStreamingStatus(`agy 正在执行：${ev.stepType ?? 'step'}`);
           } else if (ev.type === 'delta' && ev.text) {
@@ -641,14 +935,16 @@ export function App() {
         ac.signal
       );
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && askAbortRef.current === ac) {
         setErrorBanner((err as Error).message);
       }
     } finally {
-      setAsking(false);
-      setStreamingText('');
-      setStreamingStatus(null);
-      askAbortRef.current = null;
+      if (askAbortRef.current === ac) {
+        setAsking(false);
+        setStreamingText('');
+        setStreamingStatus(null);
+        askAbortRef.current = null;
+      }
     }
   };
 
@@ -780,16 +1076,31 @@ export function App() {
   };
 
   const handleEnrichGuide = async (guideId: string) => {
+    enrichAbortRef.current?.abort();
+    const ac = new AbortController();
+    enrichAbortRef.current = ac;
     setEnrichingGuide(true);
     setErrorBanner(null);
     try {
-      await api.enrichFileGuideStream(guideId, model, (ev) => {
-        if (ev.type === 'error' && ev.message) setErrorBanner(ev.message);
-      });
+      await api.enrichFileGuideStream(
+        guideId,
+        model,
+        (ev) => {
+          if (enrichAbortRef.current === ac && ev.type === 'error' && ev.message) {
+            setErrorBanner(ev.message);
+          }
+        },
+        ac.signal
+      );
     } catch (err) {
-      setErrorBanner((err as Error).message);
+      if ((err as Error).name !== 'AbortError' && enrichAbortRef.current === ac) {
+        setErrorBanner((err as Error).message);
+      }
     } finally {
-      setEnrichingGuide(false);
+      if (enrichAbortRef.current === ac) {
+        setEnrichingGuide(false);
+        enrichAbortRef.current = null;
+      }
     }
   };
 
@@ -799,6 +1110,9 @@ export function App() {
     scopePrefix?: string;
   }) => {
     if (!activeProject) return;
+    topicAbortRef.current?.abort();
+    const ac = new AbortController();
+    topicAbortRef.current = ac;
     setComputingTopicGuide(true);
     setTopicGuideStatus('准备仓库地图...');
     setErrorBanner(null);
@@ -812,6 +1126,7 @@ export function App() {
           model,
         },
         (ev) => {
+          if (topicAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setTopicGuideStatus(
               ev.stepType === 'ast_scan'
@@ -821,13 +1136,19 @@ export function App() {
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
           }
-        }
+        },
+        ac.signal
       );
     } catch (err) {
-      setErrorBanner((err as Error).message);
+      if ((err as Error).name !== 'AbortError' && topicAbortRef.current === ac) {
+        setErrorBanner((err as Error).message);
+      }
     } finally {
-      setComputingTopicGuide(false);
-      setTopicGuideStatus(null);
+      if (topicAbortRef.current === ac) {
+        setComputingTopicGuide(false);
+        setTopicGuideStatus(null);
+        topicAbortRef.current = null;
+      }
     }
   };
 
@@ -868,6 +1189,7 @@ export function App() {
       });
 
       if (loc.filePath === activeFile) {
+        setShowOverview(false);
         triggerFocus(loc.startLine, loc.startColumn);
       } else {
         await loadFile(activeProject.id, loc.filePath, loc.startLine, loc.startColumn, false);
@@ -877,28 +1199,32 @@ export function App() {
   );
 
   const handleGoBack = useCallback(async () => {
-    if (!activeProject || navState.index <= 0) return;
-    const prevIdx = navState.index - 1;
-    const entry = navState.stack[prevIdx];
+    const nav = navStateRef.current;
+    if (!activeProject || nav.index <= 0) return;
+    const prevIdx = nav.index - 1;
+    const entry = nav.stack[prevIdx];
     setNavState((prev) => ({ ...prev, index: prevIdx }));
     if (entry.filePath === activeFile) {
+      setShowOverview(false);
       triggerFocus(entry.line, entry.column);
     } else {
       await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
     }
-  }, [activeProject, activeFile, navState, loadFile, triggerFocus]);
+  }, [activeProject, activeFile, loadFile, triggerFocus]);
 
   const handleGoForward = useCallback(async () => {
-    if (!activeProject || navState.index >= navState.stack.length - 1) return;
-    const nextIdx = navState.index + 1;
-    const entry = navState.stack[nextIdx];
+    const nav = navStateRef.current;
+    if (!activeProject || nav.index >= nav.stack.length - 1) return;
+    const nextIdx = nav.index + 1;
+    const entry = nav.stack[nextIdx];
     setNavState((prev) => ({ ...prev, index: nextIdx }));
     if (entry.filePath === activeFile) {
+      setShowOverview(false);
       triggerFocus(entry.line, entry.column);
     } else {
       await loadFile(activeProject.id, entry.filePath, entry.line, entry.column, false);
     }
-  }, [activeProject, activeFile, navState, loadFile, triggerFocus]);
+  }, [activeProject, activeFile, loadFile, triggerFocus]);
 
   const handleFindReferences = useCallback(
     async (filePath: string, line: number, column: number, symbolLabel: string) => {
@@ -948,6 +1274,9 @@ export function App() {
     kind: Exclude<DiagramKind, 'dep_graph'>;
   }) => {
     if (!activeProject) return;
+    diagramAbortRef.current?.abort();
+    const ac = new AbortController();
+    diagramAbortRef.current = ac;
     setGeneratingDiagram(true);
     setDiagramStatus('准备源码地图...');
     setErrorBanner(null);
@@ -956,6 +1285,7 @@ export function App() {
         activeProject.id,
         { topic: opts.topic, kind: opts.kind, model },
         (ev) => {
+          if (diagramAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setDiagramStatus(
               ev.stepType === 'ast_scan'
@@ -965,13 +1295,19 @@ export function App() {
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
           }
-        }
+        },
+        ac.signal
       );
     } catch (err) {
-      setErrorBanner((err as Error).message);
+      if ((err as Error).name !== 'AbortError' && diagramAbortRef.current === ac) {
+        setErrorBanner((err as Error).message);
+      }
     } finally {
-      setGeneratingDiagram(false);
-      setDiagramStatus(null);
+      if (diagramAbortRef.current === ac) {
+        setGeneratingDiagram(false);
+        setDiagramStatus(null);
+        diagramAbortRef.current = null;
+      }
     }
   };
 
@@ -1028,6 +1364,7 @@ export function App() {
   const handleJumpTrail = (entry: ReadingTrailEntry) => {
     if (!activeProject) return;
     if (entry.filePath === activeFile) {
+      setShowOverview(false);
       triggerFocus(entry.line);
     } else {
       void loadFile(activeProject.id, entry.filePath, entry.line, 1, false);
@@ -1035,8 +1372,9 @@ export function App() {
   };
 
   const handleAskAboutQuestion = useCallback(
-    (payload: AskQuestionPayload) => {
+    async (payload: AskQuestionPayload) => {
       if (!activeProject) return;
+      const targetProjectId = activeProject.id;
       const line = payload.startLine ?? 1;
       const symHint = payload.symbolName ? `（${payload.symbolName}）` : '';
       const promptText = `关于路线「${payload.routeTitle}」中的 ${payload.filePath}${symHint}（${payload.reason}），我的疑问是：`;
@@ -1044,8 +1382,8 @@ export function App() {
       setDraftPrompt({ text: promptText, seq: draftSeqRef.current });
       setRightOpen(true);
       setRightTab('qa');
-      void loadFile(activeProject.id, payload.filePath, line, 1, true, 'plan');
-      if (payload.startLine) {
+      await loadFile(targetProjectId, payload.filePath, line, 1, true, 'plan');
+      if (activeProjectIdRef.current === targetProjectId && payload.startLine) {
         setSelection({
           filePath: payload.filePath,
           startLine: payload.startLine,
@@ -1249,6 +1587,7 @@ export function App() {
     try {
       const res = await api.updateOverlay(layerId, { enabled });
       setOverlays(res.overlays);
+      setAnnotations((prev) => filterEnabledOverlayAnnotations(prev, res.overlays));
       if (activeFile) {
         await loadFile(activeProject.id, activeFile, undefined, undefined, false);
       }
@@ -1262,6 +1601,7 @@ export function App() {
     try {
       const res = await api.deleteOverlay(layerId);
       setOverlays(res.overlays);
+      setAnnotations((prev) => filterEnabledOverlayAnnotations(prev, res.overlays));
       if (activeFile) {
         await loadFile(activeProject.id, activeFile, undefined, undefined, false);
       }
@@ -1281,20 +1621,18 @@ export function App() {
   };
 
   const handleCloseTab = (fp: string) => {
-    setOpenFiles((prev) => {
-      const idx = prev.indexOf(fp);
-      const next = prev.filter((x) => x !== fp);
-      if (fp === activeFile) {
-        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-        if (fallback && activeProject) {
-          void loadFile(activeProject.id, fallback, undefined, undefined, false);
-        } else {
-          setActiveFile(null);
-          setFileContent('');
-        }
+    const idx = openFiles.indexOf(fp);
+    const next = openFiles.filter((x) => x !== fp);
+    setOpenFiles(next);
+    if (fp === activeFile) {
+      const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+      if (fallback && activeProject) {
+        void loadFile(activeProject.id, fallback, undefined, undefined, false);
+      } else {
+        setActiveFile(null);
+        setFileContent('');
       }
-      return next;
-    });
+    }
   };
 
   // Auto-dismiss success/info toast
@@ -1306,23 +1644,26 @@ export function App() {
 
   // Persist sidebar widths
   useEffect(() => {
-    localStorage.setItem('codereader.leftWidth', String(leftWidth));
+    try {
+      localStorage.setItem('codereader.leftWidth', String(leftWidth));
+    } catch {
+      // ignore storage errors
+    }
   }, [leftWidth]);
 
   useEffect(() => {
-    localStorage.setItem('codereader.rightWidth', String(rightWidth));
+    try {
+      localStorage.setItem('codereader.rightWidth', String(rightWidth));
+    } catch {
+      // ignore storage errors
+    }
   }, [rightWidth]);
 
   // Global IDE keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const inEditable =
-        tag === 'INPUT' ||
-        tag === 'SELECT' ||
-        (tag === 'TEXTAREA' && !target?.classList.contains('inputarea'));
+      const inEditable = isEditableTarget(e.target);
 
       if (mod && e.key.toLowerCase() === 'p') {
         e.preventDefault();
@@ -1339,16 +1680,16 @@ export function App() {
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         setRightOpen((v) => !v);
-      } else if (e.altKey && e.key === 'ArrowLeft') {
+      } else if (e.altKey && e.key === 'ArrowLeft' && !inEditable) {
         e.preventDefault();
         void handleGoBack();
-      } else if (e.altKey && e.key === 'ArrowRight') {
+      } else if (e.altKey && e.key === 'ArrowRight' && !inEditable) {
         e.preventDefault();
         void handleGoForward();
-      } else if (e.altKey && !mod && e.code === 'BracketLeft') {
+      } else if (e.altKey && !mod && e.code === 'BracketLeft' && !inEditable) {
         e.preventDefault();
         stepActiveRoute(-1);
-      } else if (e.altKey && !mod && e.code === 'BracketRight') {
+      } else if (e.altKey && !mod && e.code === 'BracketRight' && !inEditable) {
         e.preventDefault();
         stepActiveRoute(1);
       } else if (e.key === 'Escape' && showRepoPopover) {
@@ -1425,27 +1766,52 @@ export function App() {
           <div className="divider-v" />
 
           {projects.length > 0 && (
-            <select
-              className="select"
-              style={{ fontWeight: 500, minWidth: 120 }}
-              value={activeProject?.id ?? ''}
-              onChange={(e) => {
-                if (e.target.value) void openProjectById(e.target.value);
-              }}
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <select
+                className="select"
+                style={{ fontWeight: 500, minWidth: 120 }}
+                value={activeProject?.id ?? ''}
+                onChange={(e) => {
+                  if (e.target.value) {
+                    void openProjectById(e.target.value).catch((err: Error) => setErrorBanner(err.message));
+                  }
+                }}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              {activeProject && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  title="在新浏览器窗口/标签页中独立打开当前项目与文件"
+                  onClick={() =>
+                    void handleOpenInNewWindow({
+                      projectId: activeProject.id,
+                      filePath: showOverview ? null : activeFile,
+                      line: focusTarget?.line,
+                      commit: showOverview ? null : viewCommit,
+                    })
+                  }
+                >
+                  <ExternalLink size={13} />
+                </button>
+              )}
+            </div>
           )}
 
           <button
             type="button"
             className={`btn ${showRepoPopover ? 'btn-icon-active' : ''}`}
-            onClick={() => setShowRepoPopover((v) => !v)}
-            title="打开新的本地代码仓库"
+            onClick={() => {
+              const next = !showRepoPopover;
+              setShowRepoPopover(next);
+              if (next) void refreshWorkspaceRepos();
+            }}
+            title="打开或切换工作区代码仓库"
           >
             <FolderPlus size={14} />
             打开仓库
@@ -1569,12 +1935,12 @@ export function App() {
         {showRepoPopover && (
           <div className="repo-popover" onMouseDown={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-              <span style={{ fontWeight: 600, fontSize: 12.5 }}>打开本地代码仓库</span>
+              <span style={{ fontWeight: 600, fontSize: 12.5 }}>打开或切换仓库</span>
               <button type="button" className="btn-ghost" onClick={() => setShowRepoPopover(false)}>
                 <X size={14} />
               </button>
             </div>
-            <form onSubmit={handleOpenRepo} style={{ display: 'flex', gap: 6 }}>
+            <form onSubmit={handleOpenRepo} style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
               <input
                 autoFocus
                 className="input"
@@ -1587,6 +1953,153 @@ export function App() {
                 打开
               </button>
             </form>
+
+            {/* Discovered repositories under configured workspace roots */}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9, marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  工作区根目录仓库 ({workspaceRepos.length})
+                </span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  disabled={scanningRepos}
+                  onClick={() => void refreshWorkspaceRepos()}
+                >
+                  <RefreshCw size={11} />
+                  {scanningRepos ? '扫描中...' : '刷新'}
+                </button>
+              </div>
+              {workspaceRepos.length === 0 ? (
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  暂未扫描到 Git 仓库，可在下方添加项目根目录（如 <code>/Users/zhuzhuri/Projects</code>）。
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 200, overflowY: 'auto' }}>
+                  {workspaceRepos.map((repo) => {
+                    const isCurrent = activeProject?.rootPath === repo.rootPath;
+                    return (
+                      <div
+                        key={repo.rootPath}
+                        className="overview-item-row"
+                        style={{
+                          padding: '5px 8px',
+                          borderColor: isCurrent ? 'rgba(96, 165, 250, 0.5)' : undefined,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            background: 'transparent',
+                            border: 'none',
+                            padding: 0,
+                            color: 'inherit',
+                            textAlign: 'left',
+                            cursor: 'pointer',
+                          }}
+                          onClick={() => void openRepoByPath(repo.rootPath)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: isCurrent ? 'var(--accent)' : 'var(--text)' }}>
+                              {repo.name}
+                            </span>
+                            {repo.branch && (
+                              <span className="badge" style={{ fontSize: 10 }}>
+                                {repo.branch}@{repo.commit ?? ''}
+                              </span>
+                            )}
+                            {repo.openedProjectId && (
+                              <span className="badge badge-ok" style={{ fontSize: 10 }}>
+                                已打开
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: 10.5,
+                              color: 'var(--text-muted)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {repo.rootPath}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title={`在新窗口打开 ${repo.name}`}
+                          onClick={() =>
+                            void handleOpenInNewWindow({
+                              projectId: repo.openedProjectId,
+                              rootPath: repo.rootPath,
+                            })
+                          }
+                        >
+                          <ExternalLink size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Workspace Root Configuration */}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                项目根地址配置
+              </div>
+              {workspaceRoots.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
+                  {workspaceRoots.map((root) => (
+                    <div
+                      key={root}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        padding: '3px 7px',
+                        borderRadius: 6,
+                        background: 'rgba(255,255,255,0.03)',
+                        border: '1px solid var(--border)',
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: 11,
+                      }}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{root}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="移除此根目录"
+                        onClick={() => void handleRemoveWorkspaceRoot(root)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <form onSubmit={handleAddWorkspaceRoot} style={{ display: 'flex', gap: 6 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+                  value={newRootInput}
+                  onChange={(e) => setNewRootInput(e.target.value)}
+                  placeholder="添加根目录路径，如 /Users/zhuzhuri/Projects"
+                />
+                <button className="btn" type="submit" style={{ fontSize: 11.5, padding: '4px 9px' }}>
+                  <Plus size={12} />
+                  添加
+                </button>
+              </form>
+            </div>
           </div>
         )}
       </header>
@@ -1635,6 +2148,7 @@ export function App() {
                 <div className="pane-body">
                   {leftTab === 'tree' && (
                     <FileTree
+                      key={activeProject.id}
                       projectId={activeProject.id}
                       activeFile={activeFile}
                       fileBadges={fileBadges}
@@ -1646,11 +2160,15 @@ export function App() {
                       filePath={activeFile}
                       symbols={outlineSymbols}
                       loading={outlineLoading}
-                      onJumpToLine={(ln) => triggerFocus(ln)}
+                      onJumpToLine={(ln) => {
+                        setShowOverview(false);
+                        triggerFocus(ln);
+                      }}
                     />
                   )}
                   {leftTab === 'guide' && (
                     <CurriculumPanel
+                      key={activeProject.id}
                       activeFile={activeFile}
                       plans={plans}
                       guides={fileGuides}
@@ -1682,6 +2200,7 @@ export function App() {
                   )}
                   {leftTab === 'search' && (
                     <SearchPanel
+                      key={activeProject.id}
                       projectId={activeProject.id}
                       onSelectMatch={(fp, ln) => void loadFile(activeProject.id, fp, ln)}
                     />
@@ -1747,6 +2266,11 @@ export function App() {
                       if (kind === 'plan') void handleToggleStepStatus(id, 'done');
                       else void handleToggleGuideStatus(id, 'done');
                     }}
+                    onProjectUpdated={(updated) => {
+                      setActiveProject(updated);
+                      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+                    }}
+                    onNotify={(msg) => notify(msg)}
                   />
                 }
                 onSelectTab={(fp) => void loadFile(activeProject.id, fp, undefined, undefined, false)}
@@ -1816,6 +2340,7 @@ export function App() {
               />
               <section className="pane pane-right" style={{ width: rightWidth }}>
                 <QaDrawer
+                  key={activeProject.id}
                   activeTab={rightTab}
                   onTabChange={setRightTab}
                   diagramCount={diagrams.length}
@@ -1861,7 +2386,10 @@ export function App() {
                   onAsk={(q) => void handleAsk(q)}
                   onCancelAsk={() => askAbortRef.current?.abort()}
                   onPromoteQaToAnnotation={(qa) => void handlePromoteQa(qa)}
-                  onJumpToLine={(ln) => triggerFocus(ln)}
+                  onJumpToLine={(ln) => {
+                    setShowOverview(false);
+                    triggerFocus(ln);
+                  }}
                   onJumpToFileLine={handleJumpToFileLine}
                   onJumpToFileLineAtCommit={handleJumpToFileLineAtCommit}
                   onJumpToSymbol={(sym, anchors) => void handleJumpToSymbol(sym, anchors)}

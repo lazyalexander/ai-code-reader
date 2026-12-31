@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   Annotation,
   AnnotationSource,
+  AppSettings,
+  AttachmentMode,
   Diagram,
   DiagramKind,
   DiagramNodeLink,
@@ -35,12 +37,12 @@ export function hashSnippet(snippet: string): string {
 
 export type { VersionInfo, VersionStatus };
 
-/** Current commit of a project: pinned baseline first, falling back to the live git HEAD. */
+/** Current live commit of a local repo (live git HEAD first, falling back to pinned baseline). */
 export function currentCommit(
   project: Pick<Project, 'pinnedCommit'>,
   gitCommit?: string | null
 ): string | null {
-  return project.pinnedCommit || gitCommit || null;
+  return gitCommit || project.pinnedCommit || null;
 }
 
 /** Commits may be stored short or full; treat prefix matches as equal. */
@@ -140,7 +142,14 @@ export class ReaderDatabase {
         root_path TEXT NOT NULL UNIQUE,
         agy_conversation_id TEXT,
         pinned_commit TEXT,
+        attachment_mode TEXT NOT NULL DEFAULT 'external',
         created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
@@ -311,6 +320,9 @@ export class ReaderDatabase {
     if (!cols.some((c) => c.name === 'pinned_commit')) {
       this.db.exec('ALTER TABLE projects ADD COLUMN pinned_commit TEXT');
     }
+    if (!cols.some((c) => c.name === 'attachment_mode')) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN attachment_mode TEXT NOT NULL DEFAULT 'external'");
+    }
     const ovCols = this.db.prepare('PRAGMA table_info(overlay_layers)').all() as Array<{ name: string }>;
     if (!ovCols.some((c) => c.name === 'remote_url')) {
       this.db.exec('ALTER TABLE overlay_layers ADD COLUMN remote_url TEXT');
@@ -337,7 +349,7 @@ export class ReaderDatabase {
           );
           INSERT INTO dep_graph_cache_v2 (project_id, commit_sha, graph_json, updated_at)
             SELECT d.project_id, COALESCE(p.pinned_commit, ''), d.graph_json, d.updated_at
-            FROM dep_graph_cache d LEFT JOIN projects p ON p.id = d.project_id;
+            FROM dep_graph_cache d INNER JOIN projects p ON p.id = d.project_id;
           DROP TABLE dep_graph_cache;
           ALTER TABLE dep_graph_cache_v2 RENAME TO dep_graph_cache;
         `);
@@ -420,6 +432,82 @@ export class ReaderDatabase {
       .prepare('UPDATE projects SET pinned_commit = ?, updated_at = ? WHERE id = ?')
       .run(commit, nowIso(), projectId);
     return this.getProject(projectId);
+  }
+
+  setProjectAttachmentMode(projectId: string, mode: AttachmentMode): Project | null {
+    this.db
+      .prepare('UPDATE projects SET attachment_mode = ?, updated_at = ? WHERE id = ?')
+      .run(mode, nowIso(), projectId);
+    return this.getProject(projectId);
+  }
+
+  // --- App Settings ---
+
+  getAppSettings(): AppSettings {
+    const defaultProjectsDir = path.join(os.homedir(), 'Projects');
+    const defaultAttachmentsRoot = path.join(os.homedir(), '.codereader', 'projects');
+
+    const rootsRow = this.db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'workspaceRoots'")
+      .get() as { value_json: string } | undefined;
+    const attachRow = this.db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'attachmentsRoot'")
+      .get() as { value_json: string } | undefined;
+
+    let workspaceRoots: string[];
+    if (rootsRow) {
+      try {
+        const parsed = JSON.parse(rootsRow.value_json);
+        workspaceRoots = Array.isArray(parsed)
+          ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+      } catch {
+        workspaceRoots = [];
+      }
+    } else {
+      workspaceRoots = fs.existsSync(defaultProjectsDir) ? [defaultProjectsDir] : [];
+    }
+
+    let attachmentsRoot = defaultAttachmentsRoot;
+    if (attachRow) {
+      try {
+        const parsed = JSON.parse(attachRow.value_json);
+        if (typeof parsed === 'string' && parsed.trim()) attachmentsRoot = parsed.trim();
+      } catch {
+        // keep default
+      }
+    }
+
+    return { workspaceRoots, attachmentsRoot };
+  }
+
+  updateAppSettings(patch: Partial<AppSettings>): AppSettings {
+    const current = this.getAppSettings();
+    const now = nowIso();
+    const nextRoots =
+      patch.workspaceRoots !== undefined
+        ? Array.from(
+            new Set(
+              patch.workspaceRoots
+                .map((p) => p.trim())
+                .filter(Boolean)
+                .map((p) => path.resolve(p))
+            )
+          )
+        : current.workspaceRoots;
+    const nextAttachmentsRoot =
+      patch.attachmentsRoot !== undefined && patch.attachmentsRoot.trim()
+        ? path.resolve(patch.attachmentsRoot.trim())
+        : current.attachmentsRoot;
+
+    const upsert = this.db.prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+    );
+    upsert.run('workspaceRoots', JSON.stringify(nextRoots), now);
+    upsert.run('attachmentsRoot', JSON.stringify(nextAttachmentsRoot), now);
+
+    return { workspaceRoots: nextRoots, attachmentsRoot: nextAttachmentsRoot };
   }
 
   updateAnnotationLines(id: string, startLine: number, endLine: number): Annotation | null {
@@ -634,14 +722,23 @@ export class ReaderDatabase {
     this.db.exec('BEGIN');
     try {
       const existing = this.db
-        .prepare('SELECT id FROM reading_plans WHERE id = ?')
-        .get(planId);
+        .prepare('SELECT id, project_id FROM reading_plans WHERE id = ?')
+        .get(planId) as { id: string; project_id: string } | undefined;
       if (existing) {
+        if (existing.project_id !== input.projectId) {
+          throw new Error(`Reading plan ${planId} belongs to another project`);
+        }
         this.db
           .prepare(
-            'UPDATE reading_plans SET title = ?, topic = ?, goal = ?, base_commit = ?, updated_at = ? WHERE id = ?'
+            `UPDATE reader_state SET active_step_id = NULL
+             WHERE project_id = ? AND active_step_id IN (SELECT id FROM plan_steps WHERE plan_id = ?)`
           )
-          .run(input.title, input.topic, input.goal, baseCommit, now, planId);
+          .run(input.projectId, planId);
+        this.db
+          .prepare(
+            'UPDATE reading_plans SET title = ?, topic = ?, goal = ?, base_commit = ?, updated_at = ? WHERE id = ? AND project_id = ?'
+          )
+          .run(input.title, input.topic, input.goal, baseCommit, now, planId, input.projectId);
         this.db.prepare('DELETE FROM plan_steps WHERE plan_id = ?').run(planId);
       } else {
         this.db
@@ -745,13 +842,16 @@ export class ReaderDatabase {
     if (input.id) {
       const existing = this.getAnnotation(input.id);
       if (existing) {
+        if (existing.projectId !== input.projectId) {
+          throw new Error(`Annotation ${input.id} belongs to another project`);
+        }
         this.db
           .prepare(
             `UPDATE annotations
              SET file_path = ?, symbol_name = ?, start_line = ?, end_line = ?,
                  code_snippet = ?, code_hash = ?, title = ?, content_md = ?,
                  source_type = ?, updated_at = ?
-             WHERE id = ?`
+             WHERE id = ? AND project_id = ?`
           )
           .run(
             input.filePath,
@@ -764,7 +864,8 @@ export class ReaderDatabase {
             input.contentMd,
             input.sourceType ?? existing.sourceType,
             now,
-            input.id
+            input.id,
+            input.projectId
           );
         return this.getAnnotation(input.id)!;
       }
@@ -1262,8 +1363,21 @@ export class ReaderDatabase {
     annotations: OverlayAnnotationEntry[];
   }): OverlayLayer {
     const now = nowIso();
-    const id = input.id || randomUUID();
-    const existing = input.id ? this.getOverlayLayer(input.id) : null;
+    let existing: OverlayLayer | null = input.id ? this.getOverlayLayer(input.id) : null;
+    if (existing && existing.projectId !== input.projectId) {
+      throw new Error(`Overlay layer ${input.id} belongs to another project`);
+    }
+    if (!existing && !input.id) {
+      const matched = this.db
+        .prepare(
+          `SELECT * FROM overlay_layers
+           WHERE project_id = ? AND name = ? AND COALESCE(base_commit, '') = COALESCE(?, '')
+           LIMIT 1`
+        )
+        .get(input.projectId, input.name, input.baseCommit) as Record<string, unknown> | undefined;
+      if (matched) existing = mapOverlayLayer(matched);
+    }
+    const id = existing?.id || input.id || randomUUID();
     const json = JSON.stringify(input.annotations);
     if (existing) {
       this.db
@@ -1271,7 +1385,7 @@ export class ReaderDatabase {
           `UPDATE overlay_layers
            SET name = ?, remote_url = ?, base_commit = ?, base_branch = ?, source_path = ?,
                enabled = ?, annotations_json = ?, updated_at = ?
-           WHERE id = ?`
+           WHERE id = ? AND project_id = ?`
         )
         .run(
           input.name,
@@ -1282,7 +1396,8 @@ export class ReaderDatabase {
           (input.enabled ?? existing.enabled) ? 1 : 0,
           json,
           now,
-          id
+          id,
+          input.projectId
         );
       return this.getOverlayLayer(id)!;
     }
@@ -1380,6 +1495,7 @@ function mapProject(row: Record<string, unknown>): Project {
     rootPath: String(row.root_path),
     agyConversationId: row.agy_conversation_id ? String(row.agy_conversation_id) : null,
     pinnedCommit: row.pinned_commit ? String(row.pinned_commit) : null,
+    attachmentMode: row.attachment_mode === 'repo_local' ? 'repo_local' : 'external',
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

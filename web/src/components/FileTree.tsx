@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { rollupDir, type FileBadge, type FileReadState } from '../readingStatus';
 import type { TreeEntry } from '../types';
@@ -25,11 +25,15 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
   const [childrenMap, setChildrenMap] = useState<Record<string, TreeEntry[]>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   useEffect(() => {
     let cancelled = false;
+    setRootEntries([]);
     setExpanded({});
     setChildrenMap({});
+    setLoadingDirs({});
     setError(null);
     api
       .getTree(projectId, '', 1)
@@ -45,18 +49,23 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
   }, [projectId]);
 
   const toggleDir = async (dirPath: string) => {
+    const targetProject = projectId;
     const nextOpen = !expanded[dirPath];
     setExpanded((prev) => ({ ...prev, [dirPath]: nextOpen }));
 
     if (nextOpen && !childrenMap[dirPath] && !loadingDirs[dirPath]) {
       setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
       try {
-        const res = await api.getTree(projectId, dirPath, 1);
+        const res = await api.getTree(targetProject, dirPath, 1);
+        if (projectIdRef.current !== targetProject) return;
         setChildrenMap((prev) => ({ ...prev, [dirPath]: res.entries }));
       } catch (err) {
+        if (projectIdRef.current !== targetProject) return;
         setError((err as Error).message);
       } finally {
-        setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        if (projectIdRef.current === targetProject) {
+          setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        }
       }
     }
   };

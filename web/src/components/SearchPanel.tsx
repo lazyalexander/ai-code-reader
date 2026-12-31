@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { SearchMatch } from '../types';
 
@@ -12,16 +12,36 @@ export function SearchPanel({ projectId, onSelectMatch }: SearchPanelProps) {
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<SearchMatch[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+
+  useEffect(() => {
+    setQuery('');
+    setMatches([]);
+    setLoading(false);
+    setError(null);
+  }, [projectId]);
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim()) return;
+    const targetProject = projectId;
     setLoading(true);
+    setError(null);
     try {
-      const res = await api.search(projectId, query.trim());
-      setMatches(res.matches);
+      const res = await api.search(targetProject, query.trim());
+      if (projectIdRef.current === targetProject) {
+        setMatches(res.matches);
+      }
+    } catch (err) {
+      if (projectIdRef.current === targetProject) {
+        setError((err as Error).message);
+      }
     } finally {
-      setLoading(false);
+      if (projectIdRef.current === targetProject) {
+        setLoading(false);
+      }
     }
   };
 
@@ -41,6 +61,7 @@ export function SearchPanel({ projectId, onSelectMatch }: SearchPanelProps) {
       </form>
 
       {loading && <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>搜索中...</div>}
+      {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>{error}</div>}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         {matches.map((m, idx) => (
