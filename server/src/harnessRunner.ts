@@ -160,6 +160,46 @@ export function shouldUseCommandShell(
   return platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath.trim());
 }
 
+/**
+ * Extracts the underlying JS entrypoint from a Windows npm `.cmd` shim or Node wrapper script
+ * so we can spawn Node directly with `shell: false` (preserving multiline prompts and avoiding cmd.exe truncation).
+ */
+export function parseCmdShimScript(cmdPath: string, content: string): string | null {
+  const npmMatch = /"%dp0%[\\/]([^"]+\.(?:[cm]?js))"\s+%\*/i.exec(content);
+  if (npmMatch) {
+    const rel = npmMatch[1].replace(/\\/g, '/');
+    const isWinStyle = cmdPath.includes('\\') && !cmdPath.startsWith('/');
+    return isWinStyle
+      ? path.win32.resolve(path.win32.dirname(cmdPath), npmMatch[1])
+      : path.resolve(path.dirname(cmdPath), rel);
+  }
+  const directMatch = /"[^"]*node(?:\.exe)?"\s+"([^"]+\.(?:[cm]?js))"\s+%\*/i.exec(content);
+  if (directMatch) {
+    return directMatch[1];
+  }
+  return null;
+}
+
+export function resolveCmdWrapperTarget(
+  cmdPath: string
+): { command: string; prefixArgs: string[] } | null {
+  try {
+    const stat = fs.statSync(cmdPath);
+    if (!stat.isFile() || stat.size > 16 * 1024) return null;
+    const content = fs.readFileSync(cmdPath, 'utf8');
+    const target = parseCmdShimScript(cmdPath, content);
+    if (!target || !fs.existsSync(target)) return null;
+    return { command: process.execPath, prefixArgs: [target] };
+  } catch {
+    return null;
+  }
+}
+
+function escapeWindowsCmdArg(arg: string): string {
+  const singleLine = arg.replace(/\r?\n/g, ' ');
+  return `"${singleLine.replace(/%/g, '%%').replace(/"/g, '\\"')}"`;
+}
+
 export function resolveCommandBinary(
   command: string,
   platform: NodeJS.Platform = process.platform,
@@ -658,11 +698,23 @@ export function runHarnessStream(
     harness.promptMode
   );
 
-  const binPath = resolveCommandBinary(harness.command) ?? harness.command;
-  const child = spawn(binPath, args, {
+  const rawBinPath = resolveCommandBinary(harness.command) ?? harness.command;
+  const unwrapped =
+    process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(rawBinPath)
+      ? resolveCmdWrapperTarget(rawBinPath)
+      : null;
+  const useShell = unwrapped ? false : shouldUseCommandShell(rawBinPath);
+  const spawnCmd = unwrapped ? unwrapped.command : rawBinPath;
+  const spawnArgs = unwrapped
+    ? [...unwrapped.prefixArgs, ...args]
+    : useShell
+    ? args.map(escapeWindowsCmdArg)
+    : args;
+
+  const child = spawn(spawnCmd, spawnArgs, {
     cwd: input.project.rootPath,
     env: harness.env ? { ...process.env, ...harness.env } : process.env,
-    shell: shouldUseCommandShell(binPath),
+    shell: useShell,
     windowsHide: true,
     stdio: [harness.promptMode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });

@@ -33,6 +33,7 @@ import { discoverLiveMcpTarget } from './mcpBridge.js';
 import {
   expandArgsTemplate,
   listAllHarnesses,
+  parseCmdShimScript,
   parseStructuredEventLine,
   resolveCommandBinary,
   runHarnessStream,
@@ -1116,6 +1117,16 @@ process.stdin.on('end', () => {
         PATHEXT: '.EXE;.CMD',
       });
       assert.equal(resolved, path.join(winDir, 'fakecli.cmd'));
+
+      const npmShim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
+      assert.equal(
+        parseCmdShimScript('C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd', npmShim),
+        'C:\\Users\\demo\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'
+      );
+      assert.equal(
+        parseCmdShimScript('C:\\tmp\\mock.cmd', '@echo off\r\n"C:\\node.exe" "C:\\tmp\\mock.mjs" %*\r\n'),
+        'C:\\tmp\\mock.mjs'
+      );
     } finally {
       removeTempDir(winDir);
     }
