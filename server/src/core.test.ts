@@ -8,7 +8,7 @@ import { buildTreeEntriesFromPaths, parseGitHubOwnerRepo } from './githubReader.
 import { DatabaseSync } from 'node:sqlite';
 import { runAgyStream } from './agyRunner.js';
 import { computeVersionInfo, currentCommit, explainCacheKey, hashSnippet, ReaderDatabase, sameCommit } from './db.js';
-import { commitExists, ensureGitInfoExclude, getGitHeadInfo, gitChangedFiles, listAllFiles, listAttachmentFiles, normalizeRelPath, normalizeRemoteUrl, readFileAtCommit, readFileSlice, reanchorSnippet, resolveProjectAttachmentDir, resolveSafePath, scanWorkspaceRepos, searchRepo, validateRange } from './fsReader.js';
+import { commitExists, ensureGitInfoExclude, getGitHeadInfo, gitChangedFiles, listAllFiles, listAttachmentFiles, normalizeRelPath, normalizeRemoteUrl, parseRgLineMatch, readFileAtCommit, readFileSlice, reanchorSnippet, resolveProjectAttachmentDir, resolveSafePath, scanWorkspaceRepos, searchRepo, validateRange } from './fsReader.js';
 import { LspManager } from './lspManager.js';
 import {
   buildDeterministicDepDiagram,
@@ -34,8 +34,23 @@ import {
   expandArgsTemplate,
   listAllHarnesses,
   parseStructuredEventLine,
+  resolveCommandBinary,
   runHarnessStream,
+  shouldUseCommandShell,
 } from './harnessRunner.js';
+
+function writeNodeMockBinary(dir: string, nameBase: string, jsFilePath: string): string {
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${nameBase}.cmd`);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsFilePath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  const shPath = path.join(dir, `${nameBase}.sh`);
+  fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsFilePath}" "$@"\n`, {
+    mode: 0o755,
+  });
+  return shPath;
+}
 
 describe('fsReader security & validation', () => {
   it('blocks path traversal and symlink escape outside project root', () => {
@@ -47,11 +62,24 @@ describe('fsReader security & validation', () => {
       const okFile = path.join(tmpRoot, 'main.py');
       fs.writeFileSync(okFile, 'line1\nline2\nline3\n', 'utf8');
       const symlinkPath = path.join(tmpRoot, 'escape.txt');
-      fs.symlinkSync(secretFile, symlinkPath);
+      let symlinkTested = false;
+      try {
+        fs.symlinkSync(secretFile, symlinkPath);
+        symlinkTested = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EPERM' || process.platform !== 'win32') {
+          throw err;
+        }
+        const linkDir = path.join(tmpRoot, 'escape-dir');
+        fs.symlinkSync(outsideDir, linkDir, 'junction');
+        assert.throws(() => resolveSafePath(tmpRoot, 'escape-dir/secret.txt'), /Symlink escapes project root/);
+      }
 
       assert.equal(resolveSafePath(tmpRoot, 'main.py'), okFile);
       assert.throws(() => resolveSafePath(tmpRoot, '../outside.txt'), /escapes project root/);
-      assert.throws(() => resolveSafePath(tmpRoot, 'escape.txt'), /Symlink escapes project root/);
+      if (symlinkTested) {
+        assert.throws(() => resolveSafePath(tmpRoot, 'escape.txt'), /Symlink escapes project root/);
+      }
 
       const good = validateRange(tmpRoot, 'main.py', 1, 3);
       assert.equal(good.ok, true);
@@ -624,11 +652,10 @@ describe('bug reproduction suite (server)', () => {
       const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
       const project = db.upsertProject(tmpDir, 'agy-test');
 
-      const okScript = path.join(tmpDir, 'mock-agy-ok.mjs');
+      const okJs = path.join(tmpDir, 'mock-agy-ok.mjs');
       fs.writeFileSync(
-        okScript,
-        `#!/usr/bin/env node
-const prefix = Buffer.from('{"event":"step_update","step_update":{"text_delta":"');
+        okJs,
+        `const prefix = Buffer.from('{"event":"step_update","step_update":{"text_delta":"');
 const cjk = Buffer.from('中文测试', 'utf8');
 const suffix = Buffer.from('"}}\\n');
 process.stdout.write(Buffer.concat([prefix, cjk.subarray(0, 2)]));
@@ -638,9 +665,9 @@ setTimeout(() => {
   process.stdout.write('{"event":"result","result":{"response":"中文测试"}}');
 }, 15);
 `,
-        { mode: 0o755 }
+        'utf8'
       );
-      process.env.AGY_BIN = okScript;
+      process.env.AGY_BIN = writeNodeMockBinary(tmpDir, 'mock-agy-ok', okJs);
       const events: string[] = [];
       const res1 = await runAgyStream(
         db,
@@ -650,16 +677,15 @@ setTimeout(() => {
       assert.equal(res1.fullText, '中文测试');
       assert.ok(events.includes('result'));
 
-      const hangScript = path.join(tmpDir, 'mock-agy-hang.mjs');
+      const hangJs = path.join(tmpDir, 'mock-agy-hang.mjs');
       fs.writeFileSync(
-        hangScript,
-        `#!/usr/bin/env node
-process.stdout.write('{"event":"step_update","step_update":{"text_delta":"partial"}}\\n');
+        hangJs,
+        `process.stdout.write('{"event":"step_update","step_update":{"text_delta":"partial"}}\\n');
 setInterval(() => {}, 1000);
 `,
-        { mode: 0o755 }
+        'utf8'
       );
-      process.env.AGY_BIN = hangScript;
+      process.env.AGY_BIN = writeNodeMockBinary(tmpDir, 'mock-agy-hang', hangJs);
       const runner = runAgyStream(
         db,
         { project, context: null, action: 'qa', prompt: 'hi', isolated: true },
@@ -680,7 +706,7 @@ setInterval(() => {}, 1000);
     const realRoot = path.join(tmpDir, 'real');
     const linkRoot = path.join(tmpDir, 'link');
     fs.mkdirSync(realRoot, { recursive: true });
-    fs.symlinkSync(realRoot, linkRoot);
+    fs.symlinkSync(realRoot, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
     const lsp = new LspManager();
     const prevPyright = process.env.PYRIGHT_BIN;
     try {
@@ -986,10 +1012,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
 `,
         'utf8'
       );
-      const codexBin = path.join(tmpDir, 'mock-codex.sh');
-      fs.writeFileSync(codexBin, `#!/bin/sh\nexec "${process.execPath}" "${codexJs}" "$@"\n`, {
-        mode: 0o755,
-      });
+      const codexBin = writeNodeMockBinary(tmpDir, 'mock-codex', codexJs);
       process.env.CODEX_BIN = codexBin;
 
       const updatedProj = db.setProjectHarnessId(project.id, 'codex')!;
@@ -1019,10 +1042,7 @@ process.stdin.on('end', () => {
 `,
         'utf8'
       );
-      const customBin = path.join(tmpDir, 'custom-cli.sh');
-      fs.writeFileSync(customBin, `#!/bin/sh\nexec "${process.execPath}" "${customJs}" "$@"\n`, {
-        mode: 0o755,
-      });
+      const customBin = writeNodeMockBinary(tmpDir, 'custom-cli', customJs);
 
       db.updateAppSettings({
         defaultHarnessId: 'agy',
@@ -1054,6 +1074,40 @@ process.stdin.on('end', () => {
       if (prevCodex === undefined) delete process.env.CODEX_BIN;
       else process.env.CODEX_BIN = prevCodex;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('cross-platform helpers handle Windows rg drive-colon lines, .cmd shims, and PATHEXT resolution', () => {
+    assert.deepEqual(parseRgLineMatch('src\\core\\api.rs:42:pub fn run() {', '/tmp/repo'), {
+      filePath: 'src/core/api.rs',
+      line: 42,
+      text: 'pub fn run() {',
+    });
+    assert.deepEqual(
+      parseRgLineMatch('C:\\Users\\demo\\repo\\src\\main.py:17:def main():', 'C:\\Users\\demo\\repo'),
+      {
+        filePath: 'src/main.py',
+        line: 17,
+        text: 'def main():',
+      }
+    );
+    assert.equal(parseRgLineMatch('invalid-line', '/tmp/repo'), null);
+
+    assert.equal(shouldUseCommandShell('C:\\npm\\codex.cmd', 'win32'), true);
+    assert.equal(shouldUseCommandShell('C:\\bin\\codex.exe', 'win32'), false);
+    assert.equal(shouldUseCommandShell('/usr/local/bin/codex.cmd', 'linux'), false);
+
+    const winDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-win-bin-'));
+    try {
+      const cmdFile = path.join(winDir, 'fakecli.cmd');
+      fs.writeFileSync(cmdFile, '@echo off\r\n', 'utf8');
+      const resolved = resolveCommandBinary('fakecli', 'win32', {
+        PATH: winDir,
+        PATHEXT: '.EXE;.CMD',
+      });
+      assert.equal(resolved, path.join(winDir, 'fakecli.cmd'));
+    } finally {
+      fs.rmSync(winDir, { recursive: true, force: true });
     }
   });
 });

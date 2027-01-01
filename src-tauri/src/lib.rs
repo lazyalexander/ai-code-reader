@@ -6,8 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(not(unix))]
+use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -17,39 +21,66 @@ static WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
 struct BackendState {
     port: u16,
     child: Mutex<Option<Child>>,
-    desktop_sock: Option<PathBuf>,
+    desktop_lock: Option<PathBuf>,
 }
 
 fn enriched_path() -> String {
-    let mut parts: Vec<String> = vec![
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/usr/bin".into(),
-        "/bin".into(),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        parts.insert(0, format!("{home}/.local/bin"));
-        parts.push(format!("{home}/.cargo/bin"));
-    }
-    if let Ok(existing) = std::env::var("PATH") {
-        for p in existing.split(':').filter(|s| !s.is_empty()) {
-            if !parts.iter().any(|x| x == p) {
-                parts.push(p.to_string());
+    #[cfg(unix)]
+    {
+        let mut parts: Vec<String> = vec![
+            "/opt/homebrew/bin".into(),
+            "/usr/local/bin".into(),
+            "/usr/bin".into(),
+            "/bin".into(),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            parts.insert(0, format!("{home}/.local/bin"));
+            parts.push(format!("{home}/.cargo/bin"));
+        }
+        if let Ok(existing) = std::env::var("PATH") {
+            for p in existing.split(':').filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|x| x == p) {
+                    parts.push(p.to_string());
+                }
             }
         }
+        parts.join(":")
     }
-    parts.join(":")
+    #[cfg(windows)]
+    {
+        let mut parts: Vec<String> = Vec::new();
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            parts.push(format!("{profile}\\.local\\bin"));
+            parts.push(format!("{profile}\\.cargo\\bin"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            parts.push(format!("{appdata}\\npm"));
+        }
+        if let Ok(existing) = std::env::var("PATH") {
+            for p in existing.split(';').filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                    parts.push(p.to_string());
+                }
+            }
+        }
+        parts.join(";")
+    }
 }
 
 fn codereader_data_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .ok()
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| PathBuf::from(h).join(".codereader"))
 }
 
 #[cfg(unix)]
-fn desktop_lock_socket_path() -> Option<PathBuf> {
+fn desktop_lock_path() -> Option<PathBuf> {
     codereader_data_dir().map(|d| d.join("desktop.sock"))
+}
+
+#[cfg(not(unix))]
+fn desktop_lock_path() -> Option<PathBuf> {
+    codereader_data_dir().map(|d| d.join("desktop.port"))
 }
 
 #[cfg(unix)]
@@ -59,9 +90,16 @@ enum InstanceLockResult {
     Unavailable,
 }
 
+#[cfg(not(unix))]
+enum InstanceLockResult {
+    Primary(TcpListener),
+    FocusedExisting,
+    Unavailable,
+}
+
 #[cfg(unix)]
 fn try_focus_existing_instance() -> InstanceLockResult {
-    let Some(sock_path) = desktop_lock_socket_path() else {
+    let Some(sock_path) = desktop_lock_path() else {
         return InstanceLockResult::Unavailable;
     };
     if let Some(parent) = sock_path.parent() {
@@ -83,6 +121,49 @@ fn try_focus_existing_instance() -> InstanceLockResult {
         Ok(listener) => InstanceLockResult::Primary(listener),
         Err(err) => {
             eprintln!("[gloss] warning: failed to bind desktop single-instance socket: {err}");
+            InstanceLockResult::Unavailable
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn try_focus_existing_instance() -> InstanceLockResult {
+    let Some(port_file) = desktop_lock_path() else {
+        return InstanceLockResult::Unavailable;
+    };
+    if let Some(parent) = port_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Ok(raw) = std::fs::read_to_string(&port_file) {
+        if let Ok(port) = raw.trim().parse::<u16>() {
+            let addr = format!("127.0.0.1:{port}");
+            if let Ok(addr_parsed) = addr.parse() {
+                if let Ok(mut stream) =
+                    TcpStream::connect_timeout(&addr_parsed, Duration::from_millis(350))
+                {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+                    if stream.write_all(b"FOCUS\n").is_ok() {
+                        let mut ack = [0u8; 8];
+                        let _ = stream.read(&mut ack);
+                        return InstanceLockResult::FocusedExisting;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&port_file);
+    match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => {
+            if let Ok(addr) = listener.local_addr() {
+                let _ = std::fs::write(&port_file, addr.port().to_string());
+            }
+            InstanceLockResult::Primary(listener)
+        }
+        Err(err) => {
+            eprintln!("[gloss] warning: failed to bind desktop single-instance port: {err}");
             InstanceLockResult::Unavailable
         }
     }
@@ -119,6 +200,8 @@ fn find_sidecar_or_node_bin() -> Option<String> {
         Some("gloss-node-x86_64-apple-darwin")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("gloss-node-x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("gloss-node-aarch64-unknown-linux-gnu")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("gloss-node-x86_64-pc-windows-msvc.exe")
     } else {
@@ -138,22 +221,43 @@ fn find_sidecar_or_node_bin() -> Option<String> {
     }
 
     // 3. Fallback to system Node in dev environments
-    for cand in [
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/usr/bin/node",
-    ] {
-        if Path::new(cand).exists() {
-            return Some(cand.to_string());
+    #[cfg(unix)]
+    {
+        for cand in [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+        ] {
+            if Path::new(cand).exists() {
+                return Some(cand.to_string());
+            }
         }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let local = format!("{home}/.local/bin/node");
-        if Path::new(&local).exists() {
-            return Some(local);
+        if let Ok(home) = std::env::var("HOME") {
+            let local = format!("{home}/.local/bin/node");
+            if Path::new(&local).exists() {
+                return Some(local);
+            }
         }
+        Some("node".to_string())
     }
-    Some("node".to_string())
+    #[cfg(windows)]
+    {
+        for cand in ["C:\\Program Files\\nodejs\\node.exe"] {
+            if Path::new(cand).exists() {
+                return Some(cand.to_string());
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let local = PathBuf::from(local_app)
+                .join("Programs")
+                .join("nodejs")
+                .join("node.exe");
+            if local.exists() {
+                return Some(local.to_string_lossy().to_string());
+            }
+        }
+        Some("node.exe".to_string())
+    }
 }
 
 fn is_gloss_health_ok(port: u16) -> bool {
@@ -227,6 +331,12 @@ fn start_backend(app: &tauri::AppHandle) -> (u16, Option<Child>) {
     };
 
     let mut cmd = Command::new(&node_bin);
+    #[cfg(windows)]
+    {
+        // Prevent flashing a console window when spawning gloss-node.exe from GUI app
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.arg(&entry)
         .current_dir(&resource_dir)
         // Port 0 lets the OS assign an ephemeral conflict-free loopback port exclusively for Gloss.app
@@ -327,12 +437,37 @@ fn open_new_window(app: tauri::AppHandle, search: Option<String>) -> Result<(), 
 #[tauri::command]
 fn reveal_in_finder(path: String) -> Result<(), String> {
     let target = Path::new(&path);
-    let mut cmd = Command::new("open");
-    if target.is_file() {
-        cmd.arg("-R");
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&path);
+        cmd.status().map_err(|e| e.to_string())?;
     }
-    cmd.arg(&path);
-    cmd.status().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{path}"));
+        } else {
+            cmd.arg(&path);
+        }
+        cmd.status().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let open_target = if target.is_file() {
+            target.parent().unwrap_or(target)
+        } else {
+            target
+        };
+        Command::new("xdg-open")
+            .arg(open_target)
+            .status()
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -353,22 +488,6 @@ fn focus_or_reopen_window(app: &tauri::AppHandle) {
 
 fn build_app_menu(app: &tauri::AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
     let is_en = locale == "en";
-    let app_submenu = Submenu::with_items(
-        app,
-        "Gloss",
-        true,
-        &[
-            &PredefinedMenuItem::about(app, None, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::services(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::hide(app, None)?,
-            &PredefinedMenuItem::hide_others(app, None)?,
-            &PredefinedMenuItem::show_all(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
-        ],
-    )?;
 
     let new_win_item = MenuItem::with_id(
         app,
@@ -384,49 +503,111 @@ fn build_app_menu(app: &tauri::AppHandle, locale: &str) -> tauri::Result<Menu<ta
         true,
         Some("CmdOrCtrl+O"),
     )?;
-    let file_submenu = Submenu::with_items(
-        app,
-        if is_en { "File" } else { "文件" },
-        true,
-        &[
-            &new_win_item,
-            &open_repo_item,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
-        ],
-    )?;
 
-    let edit_submenu = Submenu::with_items(
-        app,
-        if is_en { "Edit" } else { "编辑" },
-        true,
-        &[
-            &PredefinedMenuItem::undo(app, None)?,
-            &PredefinedMenuItem::redo(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::cut(app, None)?,
-            &PredefinedMenuItem::copy(app, None)?,
-            &PredefinedMenuItem::paste(app, None)?,
-            &PredefinedMenuItem::select_all(app, None)?,
-        ],
-    )?;
+    #[cfg(target_os = "macos")]
+    {
+        let app_submenu = Submenu::with_items(
+            app,
+            "Gloss",
+            true,
+            &[
+                &PredefinedMenuItem::about(app, None, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::services(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, None)?,
+                &PredefinedMenuItem::hide_others(app, None)?,
+                &PredefinedMenuItem::show_all(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::quit(app, None)?,
+            ],
+        )?;
+        let file_submenu = Submenu::with_items(
+            app,
+            if is_en { "File" } else { "文件" },
+            true,
+            &[
+                &new_win_item,
+                &open_repo_item,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::close_window(app, None)?,
+            ],
+        )?;
+        let edit_submenu = Submenu::with_items(
+            app,
+            if is_en { "Edit" } else { "编辑" },
+            true,
+            &[
+                &PredefinedMenuItem::undo(app, None)?,
+                &PredefinedMenuItem::redo(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::cut(app, None)?,
+                &PredefinedMenuItem::copy(app, None)?,
+                &PredefinedMenuItem::paste(app, None)?,
+                &PredefinedMenuItem::select_all(app, None)?,
+            ],
+        )?;
+        let window_submenu = Submenu::with_items(
+            app,
+            if is_en { "Window" } else { "窗口" },
+            true,
+            &[
+                &PredefinedMenuItem::minimize(app, None)?,
+                &PredefinedMenuItem::maximize(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::fullscreen(app, None)?,
+            ],
+        )?;
+        Menu::with_items(
+            app,
+            &[&app_submenu, &file_submenu, &edit_submenu, &window_submenu],
+        )
+    }
 
-    let window_submenu = Submenu::with_items(
-        app,
-        if is_en { "Window" } else { "窗口" },
-        true,
-        &[
-            &PredefinedMenuItem::minimize(app, None)?,
-            &PredefinedMenuItem::maximize(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::fullscreen(app, None)?,
-        ],
-    )?;
-
-    Menu::with_items(
-        app,
-        &[&app_submenu, &file_submenu, &edit_submenu, &window_submenu],
-    )
+    #[cfg(not(target_os = "macos"))]
+    {
+        let file_submenu = Submenu::with_items(
+            app,
+            if is_en { "File" } else { "文件" },
+            true,
+            &[
+                &new_win_item,
+                &open_repo_item,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::close_window(app, None)?,
+                &PredefinedMenuItem::quit(app, None)?,
+            ],
+        )?;
+        let edit_submenu = Submenu::with_items(
+            app,
+            if is_en { "Edit" } else { "编辑" },
+            true,
+            &[
+                &PredefinedMenuItem::cut(app, None)?,
+                &PredefinedMenuItem::copy(app, None)?,
+                &PredefinedMenuItem::paste(app, None)?,
+                &PredefinedMenuItem::select_all(app, None)?,
+            ],
+        )?;
+        #[cfg(target_os = "windows")]
+        let window_submenu = Submenu::with_items(
+            app,
+            if is_en { "Window" } else { "窗口" },
+            true,
+            &[
+                &PredefinedMenuItem::minimize(app, None)?,
+                &PredefinedMenuItem::maximize(app, None)?,
+            ],
+        )?;
+        #[cfg(not(target_os = "windows"))]
+        let window_submenu = Submenu::with_items(
+            app,
+            if is_en { "Window" } else { "窗口" },
+            true,
+            &[&PredefinedMenuItem::minimize(app, None)?],
+        )?;
+        Menu::with_items(app, &[&file_submenu, &edit_submenu, &window_submenu])
+    }
 }
 
 #[tauri::command]
@@ -438,17 +619,13 @@ fn set_app_locale(app: tauri::AppHandle, locale: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(unix)]
     let single_instance_listener = match try_focus_existing_instance() {
         InstanceLockResult::Primary(listener) => Some(listener),
         InstanceLockResult::FocusedExisting => return,
         InstanceLockResult::Unavailable => None,
     };
 
-    #[cfg(unix)]
-    let desktop_sock_path = desktop_lock_socket_path();
-    #[cfg(not(unix))]
-    let desktop_sock_path: Option<PathBuf> = None;
+    let desktop_lock = desktop_lock_path();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -457,10 +634,9 @@ pub fn run() {
             app.manage(BackendState {
                 port,
                 child: Mutex::new(child),
-                desktop_sock: desktop_sock_path.clone(),
+                desktop_lock: desktop_lock.clone(),
             });
 
-            #[cfg(unix)]
             if let Some(listener) = single_instance_listener {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -520,8 +696,8 @@ pub fn run() {
                         terminate_child_gracefully(&mut child);
                     }
                 }
-                if let Some(sock) = &state.desktop_sock {
-                    let _ = std::fs::remove_file(sock);
+                if let Some(lock_path) = &state.desktop_lock {
+                    let _ = std::fs::remove_file(lock_path);
                 }
             }
         }

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { GitHeadInfo, Project, ProjectAttachmentFile, WorkspaceRepo } from './types.js';
 
@@ -27,16 +28,53 @@ export interface TreeEntry {
   children?: TreeEntry[];
 }
 
-function findRgBin(): string {
+export function findRgBin(): string {
   if (process.env.RG_BIN && fs.existsSync(process.env.RG_BIN)) return process.env.RG_BIN;
-  for (const p of ['/opt/homebrew/bin/rg', '/usr/local/bin/rg', '/usr/bin/rg']) {
+  const binName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const home = os.homedir();
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(home, '.cargo', 'bin', binName),
+          path.join(home, 'scoop', 'shims', binName),
+          'C:\\ProgramData\\chocolatey\\bin\\rg.exe',
+        ]
+      : [
+          path.join(home, '.local', 'bin', binName),
+          path.join(home, '.cargo', 'bin', binName),
+          '/opt/homebrew/bin/rg',
+          '/usr/local/bin/rg',
+          '/usr/bin/rg',
+        ];
+  for (const p of candidates) {
     if (fs.existsSync(p)) return p;
   }
-  return 'rg';
+  return binName;
+}
+
+export function parseRgLineMatch(
+  rawLine: string,
+  rootPath: string
+): { filePath: string; line: number; text: string } | null {
+  const m = /^(.*?):(\d+):(.*)$/.exec(rawLine);
+  if (!m) return null;
+  const rawFile = m[1];
+  const lineNum = Number(m[2]);
+  if (!rawFile || !Number.isInteger(lineNum) || lineNum < 1) return null;
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(rawFile) || /^\\\\/.test(rawFile);
+  const rel = isWinAbs
+    ? path.win32.relative(path.win32.resolve(rootPath), rawFile)
+    : path.isAbsolute(rawFile)
+    ? path.relative(path.resolve(rootPath), rawFile)
+    : rawFile;
+  const filePath = rel.replace(/^\.[\\/]+/, '').replace(/\\/g, '/');
+  if (!filePath || filePath.startsWith('../')) return null;
+  return { filePath, line: lineNum, text: m[3] };
 }
 
 export function resolveSafePath(rootPath: string, relPath = ''): string {
   const root = path.resolve(rootPath);
+  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
   let target: string;
   if (path.isAbsolute(relPath)) {
     target = path.resolve(relPath);
@@ -44,13 +82,14 @@ export function resolveSafePath(rootPath: string, relPath = ''): string {
     const cleaned = relPath.replace(/^\/+/, '');
     target = path.resolve(root, cleaned);
   }
-  if (target !== root && !target.startsWith(root + path.sep)) {
+  if (target !== root && !target.startsWith(rootPrefix)) {
     throw new Error(`Path escapes project root: ${relPath}`);
   }
   if (fs.existsSync(target) && fs.existsSync(root)) {
     const realRoot = fs.realpathSync(root);
+    const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
     const realTarget = fs.realpathSync(target);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) {
       throw new Error(`Symlink escapes project root: ${relPath}`);
     }
   }
@@ -251,32 +290,54 @@ export function searchRepo(rootPath: string, query: string, limit = 50): SearchM
 
   const rg = spawnSync(
     findRgBin(),
-    ['--line-number', '--no-heading', '--max-count', '5', '--color', 'never', '--', query, root],
-    { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
+    ['--line-number', '--no-heading', '--max-count', '5', '--color', 'never', '--', query, '.'],
+    { cwd: root, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
   );
 
-  if (rg.error || (rg.status !== 0 && rg.status !== 1)) {
-    return [];
+  if (!rg.error && (rg.status === 0 || rg.status === 1)) {
+    const matches: SearchMatch[] = [];
+    for (const rawLine of rg.stdout.split(/\r?\n/)) {
+      if (!rawLine) continue;
+      const parsed = parseRgLineMatch(rawLine, root);
+      if (!parsed) continue;
+      matches.push({
+        filePath: parsed.filePath,
+        line: parsed.line,
+        text: parsed.text.slice(0, 300),
+      });
+      if (matches.length >= limit) break;
+    }
+    return matches;
   }
 
+  // Fallback pure-Node text search when ripgrep binary is unavailable
+  const needle = query.toLowerCase();
   const matches: SearchMatch[] = [];
-  for (const line of rg.stdout.split('\n')) {
-    if (!line) continue;
-    const firstColon = line.indexOf(':');
-    const secondColon = line.indexOf(':', firstColon + 1);
-    if (firstColon < 0 || secondColon < 0) continue;
-
-    const absFile = line.slice(0, firstColon);
-    const lineNum = Number(line.slice(firstColon + 1, secondColon));
-    const text = line.slice(secondColon + 1);
-    matches.push({
-      filePath: path.relative(root, absFile),
-      line: lineNum,
-      text: text.slice(0, 300),
-    });
+  for (const relPath of listAllFiles(root, 4000)) {
     if (matches.length >= limit) break;
+    try {
+      const abs = path.join(root, relPath);
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 512 * 1024) continue;
+      const buf = fs.readFileSync(abs);
+      if (buf.subarray(0, 2048).includes(0)) continue;
+      const lines = buf.toString('utf8').split(/\r?\n/);
+      let countForFile = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(needle)) {
+          matches.push({
+            filePath: relPath,
+            line: i + 1,
+            text: lines[i].slice(0, 300),
+          });
+          countForFile += 1;
+          if (matches.length >= limit || countForFile >= 5) break;
+        }
+      }
+    } catch {
+      // ignore unreadable file
+    }
   }
-
   return matches;
 }
 
@@ -301,16 +362,18 @@ export type RangeCheck =
 function suggestSimilar(rootPath: string, relPath: string): string[] {
   const base = path.basename(relPath);
   if (!base) return [];
-  const rg = spawnSync(findRgBin(), ['--files', '--glob', `**/${base}`, path.resolve(rootPath)], {
+  const root = path.resolve(rootPath);
+  const rg = spawnSync(findRgBin(), ['--files', '--glob', `**/${base}`, '.'], {
+    cwd: root,
     encoding: 'utf8',
     maxBuffer: 1024 * 1024,
   });
   if (rg.error || !rg.stdout) return [];
   return rg.stdout
-    .split('\n')
+    .split(/\r?\n/)
     .filter(Boolean)
     .slice(0, 3)
-    .map((f) => path.relative(path.resolve(rootPath), f));
+    .map((f) => f.replace(/^\.[\\/]+/, '').replace(/\\/g, '/'));
 }
 
 export function validateRange(

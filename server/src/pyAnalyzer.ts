@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBundledResource } from './runtime.js';
@@ -59,39 +60,94 @@ const UTILITY_HINT_RE =
 
 const ENTRY_HINT_RE = /(entrypoints\/|cli\/|llm\.py$|core\.py$|server\.py$|main\.py$)/i;
 
+function pythonCandidates(rootPath: string): Array<{ bin: string; extraArgs: string[] }> {
+  const out: Array<{ bin: string; extraArgs: string[] }> = [];
+  if (process.env.PYTHON_BIN?.trim()) {
+    out.push({ bin: process.env.PYTHON_BIN.trim(), extraArgs: [] });
+  }
+  const venvBins =
+    process.platform === 'win32'
+      ? [
+          path.join(rootPath, '.venv', 'Scripts', 'python.exe'),
+          path.join(rootPath, 'venv', 'Scripts', 'python.exe'),
+        ]
+      : [
+          path.join(rootPath, '.venv', 'bin', 'python'),
+          path.join(rootPath, 'venv', 'bin', 'python'),
+        ];
+  for (const vb of venvBins) {
+    if (fs.existsSync(vb)) out.push({ bin: vb, extraArgs: [] });
+  }
+  if (process.platform === 'win32') {
+    out.push({ bin: 'python', extraArgs: [] });
+    out.push({ bin: 'py', extraArgs: ['-3'] });
+    out.push({ bin: 'python3', extraArgs: [] });
+  } else {
+    out.push({ bin: 'python3', extraArgs: [] });
+    out.push({ bin: 'python', extraArgs: [] });
+  }
+  return out;
+}
+
 export function extractPyDepGraph(
   rootPath: string,
   includeTests = false
 ): Promise<PyDepGraph> {
-  return new Promise((resolve, reject) => {
-    const pyBin = process.env.PYTHON_BIN || 'python3';
-    const child = spawn(pyBin, [getPyDepScriptPath()], {
-      stdio: ['pipe', 'pipe', 'pipe'],
+  const candidates = pythonCandidates(rootPath);
+  const scriptPath = getPyDepScriptPath();
+
+  const trySpawn = (idx: number): Promise<PyDepGraph> =>
+    new Promise((resolve, reject) => {
+      const cand = candidates[idx];
+      const child = spawn(cand.bin, [...cand.extraArgs, scriptPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const chunks: Buffer[] = [];
+      let stderr = '';
+      let settled = false;
+      const failOrRetry = (err: Error, allowRetry: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (allowRetry && idx + 1 < candidates.length) {
+          resolve(trySpawn(idx + 1));
+        } else {
+          reject(err);
+        }
+      };
+
+      child.stdout.on('data', (d: Buffer) => chunks.push(d));
+      child.stderr.on('data', (d: Buffer) => {
+        stderr += d.toString('utf8');
+      });
+      child.on('error', (err) => failOrRetry(err, true));
+      child.on('close', (code) => {
+        if (settled) return;
+        if (code !== 0) {
+          // On Windows, Microsoft Store alias `python3` exits 9009 / reports Microsoft Store stub
+          const isWinStub =
+            process.platform === 'win32' &&
+            (code === 9009 || stderr.includes('Microsoft Store'));
+          failOrRetry(
+            new Error(stderr.trim() || `py_dep_graph exited with ${code}`),
+            isWinStub
+          );
+          return;
+        }
+        settled = true;
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as PyDepGraph;
+          resolve(parsed);
+        } catch (err) {
+          reject(err);
+        }
+      });
+
+      child.stdin.write(JSON.stringify({ rootPath, includeTests }));
+      child.stdin.end();
     });
 
-    const chunks: Buffer[] = [];
-    let stderr = '';
-    child.stdout.on('data', (d: Buffer) => chunks.push(d));
-    child.stderr.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8');
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code !== 0) {
-        reject(new Error(stderr.trim() || `py_dep_graph exited with ${code}`));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as PyDepGraph;
-        resolve(parsed);
-      } catch (err) {
-        reject(err);
-      }
-    });
-
-    child.stdin.write(JSON.stringify({ rootPath, includeTests }));
-    child.stdin.end();
-  });
+  return trySpawn(0);
 }
 
 function tarjanScc(nodes: string[], adj: Map<string, Set<string>>): string[][] {

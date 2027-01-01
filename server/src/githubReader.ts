@@ -48,15 +48,23 @@ function findGhBin(): string {
   if (process.env.GH_BIN && fs.existsSync(process.env.GH_BIN)) {
     return process.env.GH_BIN;
   }
-  const candidates = [
-    path.join(os.homedir(), '.gemini/config/plugins/github/skills/github/scripts/gh'),
-    '/opt/homebrew/bin/gh',
-    '/usr/local/bin/gh',
-  ];
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(os.homedir(), '.gemini', 'config', 'plugins', 'github', 'skills', 'github', 'scripts', 'gh.cmd'),
+          'C:\\Program Files\\GitHub CLI\\gh.exe',
+          path.join(os.homedir(), 'scoop', 'shims', 'gh.exe'),
+        ]
+      : [
+          path.join(os.homedir(), '.gemini', 'config', 'plugins', 'github', 'skills', 'github', 'scripts', 'gh'),
+          '/opt/homebrew/bin/gh',
+          '/usr/local/bin/gh',
+          '/usr/bin/gh',
+        ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  return 'gh';
+  return process.platform === 'win32' ? 'gh.exe' : 'gh';
 }
 
 function ghApiText(args: string[]): string {
@@ -65,6 +73,7 @@ function ghApiText(args: string[]): string {
     encoding: 'utf8',
     timeout: 15000,
     maxBuffer: 8 * 1024 * 1024,
+    shell: process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(ghBin),
   });
 }
 

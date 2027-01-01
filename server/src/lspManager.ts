@@ -64,6 +64,8 @@ function findPyrightBin(): string {
 
 function detectPythonPath(rootPath: string): string | undefined {
   const candidates = [
+    path.join(rootPath, '.venv', 'Scripts', 'python.exe'),
+    path.join(rootPath, 'venv', 'Scripts', 'python.exe'),
     path.join(rootPath, '.venv', 'bin', 'python'),
     path.join(rootPath, 'venv', 'bin', 'python'),
   ];
@@ -105,6 +107,7 @@ class PyrightSession {
         })
       : spawn(bin, ['--stdio'], {
           cwd: this.rootPath,
+          shell: process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
     this.proc = proc;

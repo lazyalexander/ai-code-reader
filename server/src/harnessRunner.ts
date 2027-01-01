@@ -153,40 +153,88 @@ export function getBuiltinHarnesses(): HarnessConfig[] {
   ];
 }
 
-export function resolveCommandBinary(command: string): string | null {
+export function shouldUseCommandShell(
+  binPath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath.trim());
+}
+
+export function resolveCommandBinary(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
   const trimmed = command.trim();
   if (!trimmed) return null;
 
-  if (trimmed.includes('/') || trimmed.includes('\\')) {
+  const isWin = platform === 'win32';
+  const pathMod = isWin ? path.win32 : path.posix;
+  const exts = isWin
+    ? Array.from(
+        new Set(
+          (env.PATHEXT || '.EXE;.CMD;.BAT;.COM')
+            .split(';')
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean)
+        )
+      )
+    : [''];
+
+  const isRunnableFile = (p: string): boolean => {
     try {
-      fs.accessSync(trimmed, fs.constants.X_OK);
-      return trimmed;
+      if (!fs.statSync(p).isFile()) return false;
+      if (!isWin) fs.accessSync(p, fs.constants.X_OK);
+      return true;
     } catch {
-      return null;
+      return false;
     }
+  };
+
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    if (isRunnableFile(trimmed)) return trimmed;
+    if (isWin && !pathMod.extname(trimmed)) {
+      for (const ext of exts) {
+        const cand = `${trimmed}${ext}`;
+        if (isRunnableFile(cand)) return cand;
+      }
+    }
+    return null;
   }
 
-  const home = os.homedir();
-  const pathParts = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const extra of [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-  ]) {
+  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const pathParts = (env.PATH || '').split(isWin ? ';' : ':').filter(Boolean);
+  const extras = isWin
+    ? [
+        ...(env.APPDATA ? [pathMod.join(env.APPDATA, 'npm')] : []),
+        pathMod.join(home, '.local', 'bin'),
+        pathMod.join(home, '.cargo', 'bin'),
+      ]
+    : [
+        pathMod.join(home, '.local', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin',
+      ];
+  for (const extra of extras) {
     if (!pathParts.includes(extra)) pathParts.push(extra);
   }
 
+  const joinDir = (dir: string, name: string): string =>
+    isWin && !dir.startsWith('/') ? path.win32.join(dir, name) : path.join(dir, name);
+
+  const hasExt = isWin && Boolean(pathMod.extname(trimmed));
   for (const dir of pathParts) {
-    const cand = path.join(dir, trimmed);
-    try {
-      if (fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
+    if (!isWin || hasExt) {
+      const cand = joinDir(dir, trimmed);
+      if (isRunnableFile(cand)) return cand;
+    }
+    if (isWin) {
+      for (const ext of exts) {
+        const cand = joinDir(dir, `${trimmed}${ext}`);
+        if (isRunnableFile(cand)) return cand;
       }
-    } catch {
-      // continue searching
     }
   }
   return null;
@@ -614,6 +662,7 @@ export function runHarnessStream(
   const child = spawn(binPath, args, {
     cwd: input.project.rootPath,
     env: harness.env ? { ...process.env, ...harness.env } : process.env,
+    shell: shouldUseCommandShell(binPath),
     stdio: [harness.promptMode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
 
@@ -713,7 +762,11 @@ export function runHarnessStream(
   return {
     cancel: () => {
       if (!child.killed) {
-        child.kill('SIGTERM');
+        if (process.platform === 'win32') {
+          child.kill();
+        } else {
+          child.kill('SIGTERM');
+        }
       }
     },
     done,

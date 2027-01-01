@@ -10,7 +10,8 @@
     "build": "tsc",
     "build:bundle": "node build-bundle.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/core.test.ts"
+    "test": "tsx --test src/core.test.ts",
+    "test:web": "tsx --test ../web/src/helpers.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",

@@ -5,7 +5,12 @@ import { fileURLToPath } from 'node:url';
 
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
 const bundleDir = path.join(serverDir, 'bundle');
-const esbuildBin = path.join(serverDir, 'node_modules/.bin/esbuild');
+const esbuildBin = path.join(
+  serverDir,
+  'node_modules',
+  '.bin',
+  process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
+);
 
 fs.rmSync(bundleDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true });
@@ -25,7 +30,7 @@ for (const [entry, outName] of [
       '--external:node:*',
       '--banner:js=import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
     ],
-    { stdio: 'inherit' }
+    { stdio: 'inherit', shell: process.platform === 'win32' }
   );
 }
 

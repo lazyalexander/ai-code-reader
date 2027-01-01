@@ -13,16 +13,49 @@ function detectHostTarget() {
   const platform = process.platform;
   const arch = process.arch;
   if (platform === 'darwin' && arch === 'arm64') {
-    return { triple: 'aarch64-apple-darwin', nodePlatform: 'darwin-arm64', ext: '' };
+    return {
+      triple: 'aarch64-apple-darwin',
+      nodePlatform: 'darwin-arm64',
+      ext: '',
+      archiveExt: 'tar.gz',
+      isWindows: false,
+    };
   }
   if (platform === 'darwin' && arch === 'x64') {
-    return { triple: 'x86_64-apple-darwin', nodePlatform: 'darwin-x64', ext: '' };
+    return {
+      triple: 'x86_64-apple-darwin',
+      nodePlatform: 'darwin-x64',
+      ext: '',
+      archiveExt: 'tar.gz',
+      isWindows: false,
+    };
   }
   if (platform === 'linux' && arch === 'x64') {
-    return { triple: 'x86_64-unknown-linux-gnu', nodePlatform: 'linux-x64', ext: '' };
+    return {
+      triple: 'x86_64-unknown-linux-gnu',
+      nodePlatform: 'linux-x64',
+      ext: '',
+      archiveExt: 'tar.gz',
+      isWindows: false,
+    };
+  }
+  if (platform === 'linux' && arch === 'arm64') {
+    return {
+      triple: 'aarch64-unknown-linux-gnu',
+      nodePlatform: 'linux-arm64',
+      ext: '',
+      archiveExt: 'tar.gz',
+      isWindows: false,
+    };
   }
   if (platform === 'win32' && arch === 'x64') {
-    return { triple: 'x86_64-pc-windows-msvc', nodePlatform: 'win-x64', ext: '.exe' };
+    return {
+      triple: 'x86_64-pc-windows-msvc',
+      nodePlatform: 'win-x64',
+      ext: '.exe',
+      archiveExt: 'zip',
+      isWindows: true,
+    };
   }
   throw new Error(`Unsupported host platform for sidecar: ${platform}/${arch}`);
 }
@@ -35,7 +68,7 @@ if (fs.existsSync(outPath) && !process.argv.includes('--force')) {
   process.exit(0);
 }
 
-const archiveName = `node-${NODE_VERSION}-${target.nodePlatform}.tar.gz`;
+const archiveName = `node-${NODE_VERSION}-${target.nodePlatform}.${target.archiveExt}`;
 const baseUrl = `https://nodejs.org/dist/${NODE_VERSION}`;
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-sidecar-'));
 
@@ -60,10 +93,34 @@ try {
   }
 
   fs.mkdirSync(binariesDir, { recursive: true });
-  const member = `node-${NODE_VERSION}-${target.nodePlatform}/bin/node${target.ext}`;
-  const buf = execFileSync('tar', ['-xzOf', archivePath, member], { maxBuffer: 200 * 1024 * 1024 });
-  fs.writeFileSync(outPath, buf);
-  fs.chmodSync(outPath, 0o755);
+
+  if (target.isWindows) {
+    const extractDir = path.join(tmpDir, 'unzipped');
+    fs.mkdirSync(extractDir, { recursive: true });
+    const qArchive = archivePath.replace(/'/g, "''");
+    const qDest = extractDir.replace(/'/g, "''");
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${qArchive}' -DestinationPath '${qDest}' -Force`,
+      ],
+      { stdio: 'inherit' }
+    );
+    const extractedBin = path.join(extractDir, `node-${NODE_VERSION}-${target.nodePlatform}`, 'node.exe');
+    if (!fs.existsSync(extractedBin)) {
+      throw new Error(`Expected extracted binary missing: ${extractedBin}`);
+    }
+    fs.copyFileSync(extractedBin, outPath);
+  } else {
+    const member = `node-${NODE_VERSION}-${target.nodePlatform}/bin/node`;
+    const buf = execFileSync('tar', ['-xzOf', archivePath, member], { maxBuffer: 200 * 1024 * 1024 });
+    fs.writeFileSync(outPath, buf);
+    fs.chmodSync(outPath, 0o755);
+  }
+
   console.log(`[prepare-sidecar] Installed ${outPath}`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

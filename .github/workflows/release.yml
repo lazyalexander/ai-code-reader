@@ -1,0 +1,111 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macos-arm64
+            bundles: dmg,app
+          - os: ubuntu-22.04
+            label: linux-x64
+            bundles: deb,appimage
+          - os: windows-latest
+            label: windows-x64
+            bundles: msi,nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            ripgrep
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix server ci
+          npm --prefix web ci
+
+      - name: Verify typecheck & tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Prepare platform Node sidecar
+        run: npm run desktop:sidecar
+
+      - name: Build Tauri bundles
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
+
+      - name: Collect installers (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          find src-tauri/target/release/bundle -maxdepth 2 -type f \( -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -exec cp {} release-assets/ \;
+          ls -lh release-assets/
+
+      - name: Collect installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File -Include *.exe,*.msi | Copy-Item -Destination release-assets/
+          Get-ChildItem release-assets/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gloss-${{ matrix.label }}
+          path: release-assets/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+
+      - name: Flatten & generate checksums
+        run: |
+          mkdir -p upload
+          find all-artifacts -type f -exec cp {} upload/ \;
+          (cd upload && sha256sum * > SHA256SUMS.txt)
+          ls -lh upload/
+          cat upload/SHA256SUMS.txt
+
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: upload/*

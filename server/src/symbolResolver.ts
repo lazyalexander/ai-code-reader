@@ -1,22 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { normalizeRelPath, resolveSafePath } from './fsReader.js';
+import { findRgBin, listAllFiles, normalizeRelPath, parseRgLineMatch, resolveSafePath } from './fsReader.js';
 import type { LspLocation, LspManager } from './lspManager.js';
-
-function findRgBin(): string {
-  if (process.env.RG_BIN) return process.env.RG_BIN;
-  const candidates = [
-    path.join(os.homedir(), '.local/bin/rg'),
-    '/opt/homebrew/bin/rg',
-    '/usr/local/bin/rg',
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return 'rg';
-}
 
 export interface SymbolAnchor {
   filePath: string;
@@ -141,14 +127,10 @@ function searchDefinitionsWithRg(
       '-g',
       '!__pycache__',
       defPattern,
-      root,
+      '.',
     ],
-    { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
   );
-
-  if (rg.error || (rg.status !== 0 && rg.status !== 1) || !rg.stdout) {
-    return [];
-  }
 
   const anchorDirs = anchors.map((a) => {
     const idx = a.filePath.lastIndexOf('/');
@@ -157,17 +139,55 @@ function searchDefinitionsWithRg(
 
   // If receiver looks like a ClassName (e.g. Scheduler.schedule), check which files define `class Scheduler`
   const classFiles = new Set<string>();
-  if (parsed.receiver && /^[A-Z]/.test(parsed.receiver)) {
+  if (!rg.error && parsed.receiver && /^[A-Z]/.test(parsed.receiver)) {
     const clsRg = spawnSync(
       rgBin,
-      ['-l', '--color', 'never', `^\\s*class\\s+${escapeRegExp(parsed.receiver)}\\b`, root],
-      { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
+      ['-l', '--color', 'never', `^\\s*class\\s+${escapeRegExp(parsed.receiver)}\\b`, '.'],
+      { cwd: root, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }
     );
     if (!clsRg.error && clsRg.stdout) {
       for (const line of clsRg.stdout.split(/\r?\n/)) {
         if (line.trim()) {
-          classFiles.add(path.relative(root, line.trim()).split(path.sep).join('/'));
+          classFiles.add(line.trim().replace(/^\.[\\/]+/, '').replace(/\\/g, '/'));
         }
+      }
+    }
+  }
+
+  const matchedLines: Array<{ rel: string; lineNum: number; preview: string }> = [];
+  if (!rg.error && (rg.status === 0 || rg.status === 1)) {
+    for (const rawLine of rg.stdout.split(/\r?\n/)) {
+      if (!rawLine) continue;
+      const parsedMatch = parseRgLineMatch(rawLine, root);
+      if (!parsedMatch) continue;
+      matchedLines.push({
+        rel: parsedMatch.filePath,
+        lineNum: parsedMatch.line,
+        preview: parsedMatch.text.trim().slice(0, 200),
+      });
+    }
+  } else {
+    // Pure Node fallback when ripgrep binary is unavailable
+    const defRe = new RegExp(defPattern);
+    const clsRe =
+      parsed.receiver && /^[A-Z]/.test(parsed.receiver)
+        ? new RegExp(`^\\s*class\\s+${escapeRegExp(parsed.receiver)}\\b`)
+        : null;
+    for (const rel of listAllFiles(root, 4000)) {
+      try {
+        const abs = path.join(root, rel);
+        const st = fs.statSync(abs);
+        if (!st.isFile() || st.size > 512 * 1024) continue;
+        const text = fs.readFileSync(abs, 'utf8');
+        if (clsRe && clsRe.test(text)) classFiles.add(rel);
+        const lines = text.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          if (defRe.test(lines[i])) {
+            matchedLines.push({ rel, lineNum: i + 1, preview: lines[i].trim().slice(0, 200) });
+          }
+        }
+      } catch {
+        // skip unreadable
       }
     }
   }
@@ -175,18 +195,7 @@ function searchDefinitionsWithRg(
   const candidates: Array<{ loc: LspLocation; score: number }> = [];
   const seen = new Set<string>();
 
-  for (const rawLine of rg.stdout.split(/\r?\n/)) {
-    if (!rawLine) continue;
-    const c1 = rawLine.indexOf(':');
-    const c2 = rawLine.indexOf(':', c1 + 1);
-    if (c1 < 0 || c2 < 0) continue;
-
-    const absFile = rawLine.slice(0, c1);
-    const lineNum = Number(rawLine.slice(c1 + 1, c2));
-    const preview = rawLine.slice(c2 + 1).trim().slice(0, 200);
-    const rel = path.relative(root, absFile).split(path.sep).join('/');
-    if (!rel || !Number.isFinite(lineNum)) continue;
-
+  for (const { rel, lineNum, preview } of matchedLines) {
     const key = `${rel}:${lineNum}`;
     if (seen.has(key)) continue;
     seen.add(key);
