@@ -663,8 +663,10 @@ export function runHarnessStream(
     cwd: input.project.rootPath,
     env: harness.env ? { ...process.env, ...harness.env } : process.env,
     shell: shouldUseCommandShell(binPath),
+    windowsHide: true,
     stdio: [harness.promptMode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  let cancelled = false;
 
   if (harness.promptMode === 'stdin' && child.stdin) {
     child.stdin.write(fullPrompt);
@@ -737,10 +739,12 @@ export function runHarnessStream(
         }
         buffer = '';
       }
-      if (signal !== null || code !== 0) {
+      if (cancelled || signal !== null || code !== 0) {
         const msg =
           stderrBuf.trim() ||
-          (signal
+          (cancelled
+            ? `${harness.id} cancelled`
+            : signal
             ? `${harness.id} terminated by signal ${signal}`
             : `${harness.id} exited with code ${code}`);
         onEvent({ type: 'error', harnessId: harness.id, message: msg });
@@ -761,12 +765,27 @@ export function runHarnessStream(
 
   return {
     cancel: () => {
-      if (!child.killed) {
-        if (process.platform === 'win32') {
+      cancelled = true;
+      if (child.killed) return;
+      if (process.platform === 'win32' && child.pid) {
+        // Kill the entire process tree (/T) so cmd.exe wrapper grandchildren also close stdout/stderr
+        try {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+          });
+        } catch {
           child.kill();
-        } else {
-          child.kill('SIGTERM');
         }
+      } else {
+        child.kill('SIGTERM');
       }
     },
     done,

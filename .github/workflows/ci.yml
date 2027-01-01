@@ -51,5 +51,8 @@ jobs:
       - name: Build server & web bundles
         run: npm run build
 
+      - name: Prepare platform Node sidecar
+        run: npm run desktop:sidecar
+
       - name: Check Rust desktop crate
         run: cargo check --manifest-path src-tauri/Cargo.toml
