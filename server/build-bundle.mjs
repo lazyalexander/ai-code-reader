@@ -1,16 +1,20 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
 const bundleDir = path.join(serverDir, 'bundle');
-const esbuildBin = path.join(
-  serverDir,
-  'node_modules',
-  '.bin',
-  process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
-);
+
+const serverRequire = createRequire(import.meta.url);
+let esbuild;
+try {
+  esbuild = serverRequire('esbuild');
+} catch {
+  // Fallback when package manager nests esbuild inside tsx
+  const tsxPkgPath = serverRequire.resolve('tsx');
+  esbuild = createRequire(tsxPkgPath)('esbuild');
+}
 
 fs.rmSync(bundleDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true });
@@ -19,19 +23,18 @@ for (const [entry, outName] of [
   ['src/index.ts', 'server.mjs'],
   ['src/mcpBridge.ts', 'gloss-mcp.mjs'],
 ]) {
-  execFileSync(
-    esbuildBin,
-    [
-      path.join(serverDir, entry),
-      '--bundle',
-      '--platform=node',
-      '--format=esm',
-      `--outfile=${path.join(bundleDir, outName)}`,
-      '--external:node:*',
-      '--banner:js=import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
-    ],
-    { stdio: 'inherit', shell: process.platform === 'win32' }
-  );
+  await esbuild.build({
+    entryPoints: [path.join(serverDir, entry)],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: path.join(bundleDir, outName),
+    external: ['node:*'],
+    banner: {
+      js: 'import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
+    },
+    logLevel: 'info',
+  });
 }
 
 fs.copyFileSync(
