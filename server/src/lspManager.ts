@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveSafePath } from './fsReader.js';
+import { isJsEntrypoint, resolveBundledResource } from './runtime.js';
 
 export interface LspLocation {
   filePath: string;
@@ -50,16 +51,15 @@ const LSP_SYMBOL_KIND: Record<number, string> = {
 function findPyrightBin(): string {
   if (process.env.PYRIGHT_BIN) return process.env.PYRIGHT_BIN;
   const baseDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(baseDir, 'pyright/langserver.index.js'),
-    path.resolve(baseDir, '../pyright/langserver.index.js'),
-    path.resolve(baseDir, '../node_modules/pyright/langserver.index.js'),
-    path.resolve(baseDir, '../node_modules/.bin/pyright-langserver'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return 'pyright-langserver';
+  const resolved = resolveBundledResource(
+    [
+      'pyright/langserver.index.js',
+      'node_modules/pyright/langserver.index.js',
+      'node_modules/.bin/pyright-langserver',
+    ],
+    baseDir
+  );
+  return resolved ?? 'pyright-langserver';
 }
 
 function detectPythonPath(rootPath: string): string | undefined {
@@ -97,10 +97,16 @@ class PyrightSession {
 
   private async startInternal(): Promise<void> {
     const bin = findPyrightBin();
-    const proc = spawn(bin, ['--stdio'], {
-      cwd: this.rootPath,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    // Run JS entrypoints via the bundled runtime instead of relying on #!/usr/bin/env node in PATH
+    const proc = isJsEntrypoint(bin)
+      ? spawn(process.execPath, [bin, '--stdio'], {
+          cwd: this.rootPath,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      : spawn(bin, ['--stdio'], {
+          cwd: this.rootPath,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
     this.proc = proc;
 
     proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));

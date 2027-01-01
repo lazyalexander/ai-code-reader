@@ -10,19 +10,24 @@ const esbuildBin = path.join(serverDir, 'node_modules/.bin/esbuild');
 fs.rmSync(bundleDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true });
 
-execFileSync(
-  esbuildBin,
-  [
-    path.join(serverDir, 'src/index.ts'),
-    '--bundle',
-    '--platform=node',
-    '--format=esm',
-    `--outfile=${path.join(bundleDir, 'server.mjs')}`,
-    '--external:node:*',
-    '--banner:js=import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
-  ],
-  { stdio: 'inherit' }
-);
+for (const [entry, outName] of [
+  ['src/index.ts', 'server.mjs'],
+  ['src/mcpBridge.ts', 'gloss-mcp.mjs'],
+]) {
+  execFileSync(
+    esbuildBin,
+    [
+      path.join(serverDir, entry),
+      '--bundle',
+      '--platform=node',
+      '--format=esm',
+      `--outfile=${path.join(bundleDir, outName)}`,
+      '--external:node:*',
+      '--banner:js=import { createRequire as __codereaderRequire } from "node:module"; const require = __codereaderRequire(import.meta.url);',
+    ],
+    { stdio: 'inherit' }
+  );
+}
 
 fs.copyFileSync(
   path.join(serverDir, 'scripts/py_dep_graph.py'),

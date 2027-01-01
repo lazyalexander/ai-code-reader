@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import cors from 'cors';
@@ -9,8 +10,8 @@ import {
   buildExplainPrompt,
   buildGuideEnrichPrompt,
   buildTopicGuidePrompt,
-  runAgyStream,
 } from './agyRunner.js';
+import { listAllHarnesses, runHarnessStream } from './harnessRunner.js';
 import {
   ReaderDatabase,
   computeVersionInfo,
@@ -56,11 +57,21 @@ import {
   extractPyDepGraph,
   type PyDepGraph,
 } from './pyAnalyzer.js';
+import {
+  defaultRuntimeFilePath,
+  parsePortEnv,
+  removeRuntimeDescriptorIfOwned,
+  type RuntimeDescriptor,
+  writeRuntimeDescriptor,
+} from './runtime.js';
 import { resolveSymbolWithContext } from './symbolResolver.js';
 import type { Diagram, FileGuide, QaMessage, ReadingPlan } from './types.js';
 
-const PORT = Number(process.env.PORT || 3456);
+const PORT = parsePortEnv(process.env.PORT, 3456);
 const HOST = process.env.HOST || '127.0.0.1';
+const OWNED_BY = process.env.GLOSS_OWNED_BY || 'server';
+const RUNTIME_FILE = defaultRuntimeFilePath();
+let boundPort = PORT;
 
 const db = new ReaderDatabase();
 const mcpRouter = new McpHttpRouter(db);
@@ -80,7 +91,10 @@ const app = express();
 app.use(
   cors({
     origin(origin, cb) {
-      if (!origin || ALLOWED_ORIGINS.has(origin)) {
+      const dynamicAllowed =
+        boundPort > 0 &&
+        (origin === `http://localhost:${boundPort}` || origin === `http://127.0.0.1:${boundPort}`);
+      if (!origin || ALLOWED_ORIGINS.has(origin) || dynamicAllowed) {
         cb(null, true);
       } else {
         cb(new Error(`Origin not allowed by CORS: ${origin}`));
@@ -94,8 +108,11 @@ app.use(express.json({ limit: '4mb' }));
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
+    app: 'gloss',
+    ownedBy: OWNED_BY,
+    pid: process.pid,
     dbPath: db.dbPath,
-    port: PORT,
+    port: boundPort,
   });
 });
 
@@ -136,9 +153,22 @@ app.get('/api/settings', (_req, res) => {
 });
 
 app.put('/api/settings', (req, res) => {
+  const harnessSchema = z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    command: z.string().min(1),
+    argsTemplate: z.array(z.string()),
+    resumeArgsTemplate: z.array(z.string()).optional(),
+    promptMode: z.enum(['arg', 'stdin']).default('arg'),
+    outputMode: z.enum(['auto', 'ndjson', 'plain-text']).default('auto'),
+    description: z.string().optional(),
+    env: z.record(z.string()).optional(),
+  });
   const schema = z.object({
     workspaceRoots: z.array(z.string().min(1)).optional(),
     attachmentsRoot: z.string().min(1).optional(),
+    defaultHarnessId: z.string().min(1).optional(),
+    customHarnesses: z.array(harnessSchema).optional(),
   });
   const parsed = schema.safeParse(req.body ?? {});
   if (!parsed.success) {
@@ -147,6 +177,22 @@ app.put('/api/settings', (req, res) => {
   }
   const settings = db.updateAppSettings(parsed.data);
   res.json({ settings });
+});
+
+app.get('/api/harnesses', (_req, res) => {
+  const { defaultHarnessId, harnesses } = listAllHarnesses(db);
+  const resourceDir = process.env.GLOSS_RESOURCE_DIR || path.resolve(path.dirname(new URL(import.meta.url).pathname), '../bundle');
+  const mcpScript = path.join(resourceDir, 'gloss-mcp.mjs');
+  const isSidecar = path.basename(process.execPath).startsWith('gloss-node');
+  res.json({
+    defaultHarnessId,
+    harnesses,
+    mcpBridge: {
+      command: isSidecar ? process.execPath : 'node',
+      args: [mcpScript],
+      runtimeFile: RUNTIME_FILE,
+    },
+  });
 });
 
 app.get('/api/workspace-repos', (_req, res) => {
@@ -173,26 +219,33 @@ app.patch('/api/projects/:id/settings', (req, res) => {
     return;
   }
   const schema = z.object({
-    attachmentMode: z.enum(['external', 'repo_local']),
+    attachmentMode: z.enum(['external', 'repo_local']).optional(),
     addGitExclude: z.boolean().optional(),
+    harnessId: z.string().min(1).nullable().optional(),
   });
   const parsed = schema.safeParse(req.body ?? {});
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
-  if (parsed.data.attachmentMode === 'repo_local' && isGitHubVirtualPath(project.rootPath)) {
-    res.status(400).json({ error: 'GitHub 只读虚拟项目不支持写入项目内 .codereader 目录' });
-    return;
-  }
-  if (parsed.data.attachmentMode === 'repo_local' && parsed.data.addGitExclude !== false) {
-    try {
-      ensureGitInfoExclude(project.rootPath, '.codereader/');
-    } catch {
-      // non-fatal if .git/info/exclude is not writable
+  let updated = project;
+  if (parsed.data.attachmentMode !== undefined) {
+    if (parsed.data.attachmentMode === 'repo_local' && isGitHubVirtualPath(project.rootPath)) {
+      res.status(400).json({ error: 'GitHub 只读虚拟项目不支持写入项目内 .codereader 目录' });
+      return;
     }
+    if (parsed.data.attachmentMode === 'repo_local' && parsed.data.addGitExclude !== false) {
+      try {
+        ensureGitInfoExclude(project.rootPath, '.codereader/');
+      } catch {
+        // non-fatal if .git/info/exclude is not writable
+      }
+    }
+    updated = db.setProjectAttachmentMode(updated.id, parsed.data.attachmentMode) ?? updated;
   }
-  const updated = db.setProjectAttachmentMode(project.id, parsed.data.attachmentMode) ?? project;
+  if (parsed.data.harnessId !== undefined) {
+    updated = db.setProjectHarnessId(updated.id, parsed.data.harnessId) ?? updated;
+  }
   const attachmentDir = resolveProjectAttachmentDir(updated, db.getAppSettings().attachmentsRoot);
   res.json({ project: updated, attachmentMode: updated.attachmentMode, attachmentDir });
 });
@@ -1211,7 +1264,7 @@ app.delete('/api/overlays/:layerId', (req, res) => {
   res.json({ deleted: true, overlays });
 });
 
-// --- agy CLI Streaming Endpoint (Plan / Annotate / Q&A) ---
+// --- Harness CLI Streaming Endpoint (Plan / Annotate / Q&A) ---
 app.post('/api/projects/:id/ask', async (req, res) => {
   const project = db.getProject(req.params.id);
   if (!project) {
@@ -1223,6 +1276,8 @@ app.post('/api/projects/:id/ask', async (req, res) => {
     action: z.enum(['plan', 'annotate', 'qa']).default('qa'),
     prompt: z.string().default(''),
     model: z.string().optional(),
+    harnessId: z.string().min(1).optional(),
+    locale: z.enum(['zh', 'en']).optional(),
     continueSession: z.boolean().optional(),
     contextOverride: z
       .object({
@@ -1258,7 +1313,7 @@ app.post('/api/projects/:id/ask', async (req, res) => {
     }
   };
 
-  const runner = runAgyStream(
+  const runner = runHarnessStream(
     db,
     {
       project,
@@ -1266,6 +1321,8 @@ app.post('/api/projects/:id/ask', async (req, res) => {
       action: parsed.data.action,
       prompt: parsed.data.prompt,
       model: parsed.data.model,
+      harnessId: parsed.data.harnessId,
+      locale: parsed.data.locale,
       continueSession: parsed.data.continueSession,
     },
     (ev) => sendSse(ev)
@@ -1300,28 +1357,43 @@ app.post('/api/projects/:id/ask', async (req, res) => {
   }
 });
 
-// --- Selection Explain (isolated agy conversation + cache) ---
-const EXPLAIN_PRESETS: Record<string, { label: string; instruction: string }> = {
+// --- Selection Explain (isolated conversation + cache) ---
+const EXPLAIN_PRESETS: Record<
+  string,
+  { label: string; labelEn: string; instruction: string; instructionEn: string }
+> = {
   explain: {
     label: '解释这段代码',
+    labelEn: 'Explain this snippet',
     instruction:
       '逐步解释这段代码做了什么：控制流、关键变量与数据结构、边界情况。先用一两句话概括，再展开。',
+    instructionEn:
+      'Explain step by step what this code does: control flow, key variables and data structures, and edge cases. Start with a 1-2 sentence summary, then elaborate.',
   },
   why: {
     label: '为什么这样写',
+    labelEn: 'Why is it written this way',
     instruction: '说明这段代码为什么这样设计：要解决的问题、可能的替代方案与取舍、容易踩的坑。',
+    instructionEn:
+      'Explain why this code is designed this way: the problem it solves, alternatives and trade-offs, and subtle pitfalls.',
   },
   callers: {
     label: '谁调用它',
+    labelEn: 'Who calls this',
     instruction:
       '用搜索工具在仓库中核实：谁调用了这段代码（或其所在函数）、在什么时机/条件下被调用，并列出 文件:行号。',
+    instructionEn:
+      'Verify across the repository who calls this code (or its enclosing function), under what conditions it is invoked, and cite verified file:line locations.',
   },
   dataflow: {
     label: '数据怎么流动',
+    labelEn: 'How data flows',
     instruction:
       '说明这段代码的输入来自哪里、输出流向哪里，以及关键数据结构在其中如何变化。必要时查看相关文件核实。',
+    instructionEn:
+      'Trace where inputs come from, where outputs go, and how key data structures mutate through this block. Check related files when needed.',
   },
-  custom: { label: '', instruction: '' },
+  custom: { label: '', labelEn: '', instruction: '', instructionEn: '' },
 };
 
 app.post('/api/projects/:id/explain', async (req, res) => {
@@ -1338,6 +1410,7 @@ app.post('/api/projects/:id/explain', async (req, res) => {
     preset: z.enum(['explain', 'why', 'callers', 'dataflow', 'custom']).default('explain'),
     question: z.string().optional(),
     model: z.string().optional(),
+    locale: z.enum(['zh', 'en']).optional(),
     noCache: z.boolean().optional(),
     history: z.array(z.object({ q: z.string(), a: z.string() })).max(3).optional(),
   });
@@ -1374,8 +1447,9 @@ app.post('/api/projects/:id/explain', async (req, res) => {
   }
 
   const preset = EXPLAIN_PRESETS[body.preset];
+  const locale = body.locale === 'en' ? 'en' : 'zh';
   const questionText = body.question?.trim() || undefined;
-  const label = body.preset === 'custom' ? questionText! : preset.label;
+  const label = body.preset === 'custom' ? questionText! : locale === 'en' ? preset.labelEn : preset.label;
   const history = body.history && body.history.length ? body.history : undefined;
   const model = body.model || 'gemini-4-hydrogen-low';
 
@@ -1387,7 +1461,7 @@ app.post('/api/projects/:id/explain', async (req, res) => {
     startLine: body.startLine,
     endLine: body.endLine,
     snippet: slice.content,
-    extra: [body.preset, questionText ?? '', model],
+    extra: [body.preset, questionText ?? '', model, locale],
   });
 
   res.setHeader('Content-Type', 'text/event-stream');
@@ -1422,12 +1496,13 @@ app.post('/api/projects/:id/explain', async (req, res) => {
     numberedCode,
     scope: ctx.scope,
     imports: ctx.imports,
-    instruction: preset.instruction,
+    instruction: locale === 'en' ? preset.instructionEn : preset.instruction,
     question: questionText,
+    locale,
     history,
   });
 
-  const runner = runAgyStream(
+  const runner = runHarnessStream(
     db,
     {
       project,
@@ -1436,6 +1511,7 @@ app.post('/api/projects/:id/explain', async (req, res) => {
       prompt: label,
       rawPrompt,
       isolated: true,
+      locale,
       model,
     },
     (ev) => sendSse(ev)
@@ -1592,9 +1668,11 @@ app.post('/api/file-guides/:guideId/enrich', async (req, res) => {
 
   const schema = z.object({
     model: z.string().optional(),
+    locale: z.enum(['zh', 'en']).optional(),
   });
   const parsed = schema.safeParse(req.body ?? {});
   const model = parsed.success && parsed.data.model ? parsed.data.model : 'gemini-4-hydrogen-medium';
+  const locale = parsed.success && parsed.data.locale === 'en' ? 'en' : 'zh';
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1609,10 +1687,11 @@ app.post('/api/file-guides/:guideId/enrich', async (req, res) => {
     guideId: guide.id,
     mode: guide.mode,
     entryFile: guide.entryFile,
+    locale,
     items: guide.items.slice(0, 25),
   });
 
-  const runner = runAgyStream(
+  const runner = runHarnessStream(
     db,
     {
       project,
@@ -1621,6 +1700,7 @@ app.post('/api/file-guides/:guideId/enrich', async (req, res) => {
       prompt: 'enrich_file_guide',
       rawPrompt,
       isolated: true,
+      locale,
       model,
     },
     (ev) => sendSse(ev)
@@ -1651,6 +1731,7 @@ app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
     mode: z.enum(['top_down', 'bottom_up']).default('top_down'),
     scopePrefix: z.string().optional(),
     model: z.string().optional(),
+    locale: z.enum(['zh', 'en']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1690,15 +1771,17 @@ app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
     if (closed) return;
 
     const { summaryText } = buildTopicMapSummary(graph, topic, scopePrefix);
+    const locale = parsed.data.locale === 'en' ? 'en' : 'zh';
     const rawPrompt = buildTopicGuidePrompt({
       project,
       topic,
       mode,
       scopePrefix,
       mapSummary: summaryText,
+      locale,
     });
 
-    const runner = runAgyStream(
+    const runner = runHarnessStream(
       db,
       {
         project,
@@ -1707,6 +1790,7 @@ app.post('/api/projects/:id/file-guides/topic', async (req, res) => {
         prompt: `topic_file_guide: ${topic}`,
         rawPrompt,
         isolated: true,
+        locale,
         model,
       },
       (ev) => sendSse(ev)
@@ -1934,6 +2018,7 @@ app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
     kind: z.enum(['sequence', 'flowchart', 'state', 'class']).default('sequence'),
     scopePrefix: z.string().optional(),
     model: z.string().optional(),
+    locale: z.enum(['zh', 'en']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -1973,14 +2058,16 @@ app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
     if (closed) return;
 
     const { summaryText } = buildTopicMapSummary(graph, topic, scopePrefix);
+    const locale = parsed.data.locale === 'en' ? 'en' : 'zh';
     const rawPrompt = buildDiagramPrompt({
       project,
       topic,
       kind,
       mapSummary: summaryText,
+      locale,
     });
 
-    const runner = runAgyStream(
+    const runner = runHarnessStream(
       db,
       {
         project,
@@ -1989,6 +2076,7 @@ app.post('/api/projects/:id/diagrams/generate', async (req, res) => {
         prompt: `diagram(${kind}): ${topic}`,
         rawPrompt,
         isolated: true,
+        locale,
         model,
       },
       (ev) => sendSse(ev)
@@ -2080,12 +2168,30 @@ app.all('/mcp', async (req, res) => {
 });
 
 const server = app.listen(PORT, HOST, () => {
-  console.log(`[ai-code-reader] Server listening at http://${HOST}:${PORT}`);
-  console.log(`[ai-code-reader] MCP endpoint: http://${HOST}:${PORT}/mcp`);
-  console.log(`[ai-code-reader] SQLite DB: ${db.dbPath}`);
+  const addr = server.address() as AddressInfo | null;
+  boundPort = addr?.port ?? PORT;
+  const descriptor: RuntimeDescriptor = {
+    app: 'gloss',
+    pid: process.pid,
+    port: boundPort,
+    host: HOST,
+    mcpUrl: `http://${HOST}:${boundPort}/mcp`,
+    ownedBy: OWNED_BY,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    writeRuntimeDescriptor(RUNTIME_FILE, descriptor);
+  } catch (err) {
+    console.warn('[gloss] failed to write runtime descriptor:', err);
+  }
+  console.log(`GLOSS_READY ${JSON.stringify(descriptor)}`);
+  console.log(`[gloss] Server listening at http://${HOST}:${boundPort} (ownedBy=${OWNED_BY})`);
+  console.log(`[gloss] MCP endpoint: http://${HOST}:${boundPort}/mcp`);
+  console.log(`[gloss] SQLite DB: ${db.dbPath}`);
 });
 
 async function shutdown() {
+  removeRuntimeDescriptorIfOwned(RUNTIME_FILE, process.pid);
   lspManager.closeAll();
   await mcpRouter.closeAll();
   db.close();

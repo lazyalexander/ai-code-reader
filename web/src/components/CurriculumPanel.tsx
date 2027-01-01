@@ -15,6 +15,7 @@ import {
   Square,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 import type {
   FileGuide,
   FileGuideItem,
@@ -42,6 +43,7 @@ interface CurriculumPanelProps {
   onActiveRouteKeyChange: (key: string) => void;
   activeStepId: string | null;
   suggestedEntries: string[];
+  harnessName?: string;
   generatingPlan: boolean;
   planStatus: string | null;
   planStreamText: string;
@@ -101,6 +103,7 @@ export function CurriculumPanel({
   onActiveRouteKeyChange,
   activeStepId,
   suggestedEntries,
+  harnessName = 'agy',
   generatingPlan,
   planStatus,
   planStreamText,
@@ -122,6 +125,7 @@ export function CurriculumPanel({
   onAskAboutQuestion,
   onViewAtCommit,
 }: CurriculumPanelProps) {
+  const { tx } = useI18n();
   const totalRoutes = plans.length + guides.length;
   const [creatorOpen, setCreatorOpen] = useState(totalRoutes === 0);
   const [createMode, setCreateMode] = useState<'plan' | 'topic' | 'ast'>('plan');
@@ -207,7 +211,7 @@ export function CurriculumPanel({
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Plus size={13} color="var(--accent)" />
-            新建阅读路线
+            {tx('新建阅读路线', 'New Reading Route')}
           </span>
           {creatorOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </button>
@@ -221,7 +225,7 @@ export function CurriculumPanel({
                 style={{ justifyContent: 'center', fontSize: 11, padding: '4px 3px' }}
                 onClick={() => setCreateMode('plan')}
               >
-                AI 步骤精读
+                {tx('AI 步骤精读', 'AI Step Plan')}
               </button>
               <button
                 type="button"
@@ -229,7 +233,7 @@ export function CurriculumPanel({
                 style={{ justifyContent: 'center', fontSize: 11, padding: '4px 3px' }}
                 onClick={() => setCreateMode('topic')}
               >
-                AI 横切专题
+                {tx('AI 横切专题', 'Topic Guide')}
               </button>
               <button
                 type="button"
@@ -237,7 +241,7 @@ export function CurriculumPanel({
                 style={{ justifyContent: 'center', fontSize: 11, padding: '4px 3px' }}
                 onClick={() => setCreateMode('ast')}
               >
-                AST 依赖排序
+                {tx('AST 依赖排序', 'AST Order')}
               </button>
             </div>
 
@@ -254,7 +258,10 @@ export function CurriculumPanel({
                 <textarea
                   className="textarea"
                   style={{ minHeight: 54, fontSize: 12 }}
-                  placeholder="输入精读主题（精确到函数/行号），如：梳理 vLLM V1 调度主干与 KV Cache 分配链路"
+                  placeholder={tx(
+                    '输入精读主题（精确到函数/行号），如：梳理核心请求处理主干与状态流转链路',
+                    'Describe what to trace (down to functions/lines), e.g., Trace core request handling & state flow'
+                  )}
                   value={planTopic}
                   onChange={(e) => setPlanTopic(e.target.value)}
                 />
@@ -265,7 +272,9 @@ export function CurriculumPanel({
                   disabled={generatingPlan || !planTopic.trim()}
                 >
                   {generatingPlan ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                  {generatingPlan ? 'agy 正在生成精读序列...' : '生成 AI 步骤精读 (agy + MCP)'}
+                  {generatingPlan
+                    ? tx(`${harnessName} 正在生成精读序列...`, `${harnessName} generating reading plan...`)
+                    : tx(`生成 AI 步骤精读 (${harnessName} + MCP)`, `Generate AI Plan (${harnessName} + MCP)`)}
                 </button>
               </form>
             ) : (
@@ -277,7 +286,7 @@ export function CurriculumPanel({
                     style={{ justifyContent: 'center', fontSize: 11.5, padding: '4px 6px' }}
                     onClick={() => setGuideMode('top_down')}
                   >
-                    自顶向下 (默认)
+                    {tx('自顶向下 (默认)', 'Top-Down (Default)')}
                   </button>
                   <button
                     type="button"
@@ -285,7 +294,7 @@ export function CurriculumPanel({
                     style={{ justifyContent: 'center', fontSize: 11.5, padding: '4px 6px' }}
                     onClick={() => setGuideMode('bottom_up')}
                   >
-                    自底向上
+                    {tx('自底向上', 'Bottom-Up')}
                   </button>
                 </div>
 
@@ -305,14 +314,17 @@ export function CurriculumPanel({
                     <textarea
                       className="textarea"
                       style={{ minHeight: 50, fontSize: 12 }}
-                      placeholder="输入横切专题，如：KV Cache 分配与 Prefix Caching"
+                      placeholder={tx(
+                        '输入横切专题，如：核心调度、缓存与生命周期链路',
+                        'Enter a cross-cutting topic, e.g., Core scheduling, caching & lifecycle'
+                      )}
                       value={guideTopic}
                       onChange={(e) => setGuideTopic(e.target.value)}
                     />
                     <input
                       className="input"
                       style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
-                      placeholder="限定目录前缀（可选，如 vllm/v1）"
+                      placeholder={tx('限定目录前缀（可选，如 src/core）', 'Optional folder prefix (e.g., src/core)')}
                       value={scopePrefix}
                       onChange={(e) => setScopePrefix(e.target.value)}
                     />
@@ -323,7 +335,9 @@ export function CurriculumPanel({
                       disabled={computingTopic || !guideTopic.trim()}
                     >
                       {computingTopic ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                      {computingTopic ? topicStatus || 'agy 调研专题中...' : '按专题生成文件路线'}
+                      {computingTopic
+                        ? topicStatus || tx(`${harnessName} 调研专题中...`, `${harnessName} researching topic...`)
+                        : tx('按专题生成文件路线', 'Generate Topic File Guide')}
                     </button>
                   </form>
                 ) : (
@@ -333,7 +347,7 @@ export function CurriculumPanel({
                         className="input"
                         list="curriculum-entry-suggestions"
                         style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
-                        placeholder="起点文件（如 vllm/entrypoints/llm.py）"
+                        placeholder={tx('起点文件（如 src/main.py）', 'Entry file (e.g., src/main.py)')}
                         value={entryFile}
                         onChange={(e) => setEntryFile(e.target.value)}
                       />
@@ -342,10 +356,10 @@ export function CurriculumPanel({
                           type="button"
                           className="btn"
                           style={{ fontSize: 11, padding: '4px 7px' }}
-                          title="填入当前打开的文件作为起点"
+                          title={tx('填入当前打开的文件作为起点', 'Use active file as entry')}
                           onClick={() => setEntryFile(activeFile)}
                         >
-                          当前
+                          {tx('当前', 'Current')}
                         </button>
                       )}
                     </div>
@@ -357,7 +371,7 @@ export function CurriculumPanel({
                     <input
                       className="input"
                       style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
-                      placeholder="限定目录前缀（可选，如 vllm/v1）"
+                      placeholder={tx('限定目录前缀（可选，如 src/core）', 'Optional folder prefix (e.g., src/core)')}
                       value={scopePrefix}
                       onChange={(e) => setScopePrefix(e.target.value)}
                     />
@@ -377,13 +391,15 @@ export function CurriculumPanel({
                         }
                       >
                         {computingGuide ? <Loader2 size={13} className="spin" /> : <Compass size={13} />}
-                        {computingGuide ? '分析依赖图中...' : '计算推荐阅读顺序'}
+                        {computingGuide
+                          ? tx('分析依赖图中...', 'Analyzing AST graph...')
+                          : tx('计算推荐阅读顺序', 'Compute Reading Order')}
                       </button>
                       <button
                         type="button"
                         className="btn"
                         disabled={computingGuide}
-                        title="强制重新扫描仓库 AST 依赖图"
+                        title={tx('强制重新扫描仓库 AST 依赖图', 'Re-scan AST dependency graph')}
                         onClick={() =>
                           onComputeGuide({
                             mode: guideMode,
@@ -430,7 +446,7 @@ export function CurriculumPanel({
             >
               <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {planStatus || 'agy 正在扫描生成精读序列...'}
+                {planStatus || tx(`${harnessName} 正在扫描生成精读序列...`, `${harnessName} generating reading plan...`)}
               </span>
             </span>
             <button
@@ -440,7 +456,7 @@ export function CurriculumPanel({
               onClick={onCancelPlan}
             >
               <Square size={11} />
-              停止
+              {tx('停止', 'Stop')}
             </button>
           </div>
           {planStreamText && (
@@ -452,7 +468,7 @@ export function CurriculumPanel({
                 onClick={() => setShowPlanOutput((v) => !v)}
               >
                 {showPlanOutput ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                agy 输出
+                {tx(`${harnessName} 输出`, `${harnessName} output`)}
               </button>
               {showPlanOutput && (
                 <pre
@@ -492,24 +508,24 @@ export function CurriculumPanel({
               onChange={(e) => onActiveRouteKeyChange(e.target.value)}
             >
               {plans.length > 0 && (
-                <optgroup label="AI 步骤精读">
+                <optgroup label={tx('AI 步骤精读', 'AI Step Plans')}>
                   {plans.map((p) => {
                     const d = p.steps.filter((s) => s.status === 'done').length;
                     return (
                       <option key={`plan:${p.id}`} value={`plan:${p.id}`}>
-                        [步骤精读] {p.title} ({d}/{p.steps.length})
+                        {tx('[步骤精读]', '[Plan]')} {p.title} ({d}/{p.steps.length})
                       </option>
                     );
                   })}
                 </optgroup>
               )}
               {guides.length > 0 && (
-                <optgroup label="文件阅读路线">
+                <optgroup label={tx('文件阅读路线', 'File Reading Guides')}>
                   {guides.map((g) => {
                     const d = g.items.filter((it) => it.status === 'done').length;
                     return (
                       <option key={`guide:${g.id}`} value={`guide:${g.id}`}>
-                        [文件路线] {g.title} ({d}/{g.items.length})
+                        {tx('[文件路线]', '[Guide]')} {g.title} ({d}/{g.items.length})
                       </option>
                     );
                   })}
@@ -521,7 +537,7 @@ export function CurriculumPanel({
               <button
                 className="btn"
                 type="button"
-                title="导出 Markdown 导读笔记"
+                title={tx('导出 Markdown 导读笔记', 'Export Markdown reading guide')}
                 onClick={() => onExportPlan(resolvedPlan)}
               >
                 <Download size={14} />
@@ -540,7 +556,7 @@ export function CurriculumPanel({
             <VersionBar
               item={resolvedGuide}
               onRegenerate={
-                computingGuide || resolvedGuide.title.startsWith('专题')
+                computingGuide || resolvedGuide.title.startsWith('专题') || resolvedGuide.title.startsWith('Topic')
                   ? undefined
                   : () =>
                       onComputeGuide({
@@ -564,16 +580,16 @@ export function CurriculumPanel({
                 onClick={() => onEnrichGuide(resolvedGuide.id)}
               >
                 {enrichingGuide ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                {enrichingGuide ? '补导读中...' : '补充导读'}
+                {enrichingGuide ? tx('补导读中...', 'Enriching...') : tx('补充导读', 'Enrich Guide')}
               </button>
               <button
                 type="button"
                 className="btn"
                 style={{ fontSize: 11.5 }}
-                title="把当前文件路线生成可点击 Mermaid 依赖图"
+                title={tx('把当前文件路线生成可点击 Mermaid 依赖图', 'Generate Mermaid dependency graph from this guide')}
                 onClick={() => onCreateDiagram(resolvedGuide.id)}
               >
-                生成依赖图
+                {tx('生成依赖图', 'Dep Graph')}
               </button>
             </div>
           )}
@@ -603,12 +619,15 @@ export function CurriculumPanel({
               </>
             ) : resolvedGuide ? (
               <div>
-                Python 文件 {resolvedGuide.stats.totalPyFiles} 个 · 引用边 {resolvedGuide.stats.edgeCount} 条
+                {tx(
+                  `Python 文件 ${resolvedGuide.stats.totalPyFiles} 个 · 引用边 ${resolvedGuide.stats.edgeCount} 条`,
+                  `${resolvedGuide.stats.totalPyFiles} Python files · ${resolvedGuide.stats.edgeCount} import edges`
+                )}
               </div>
             ) : null}
             <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--accent)', marginTop: 2 }}>
-              <span>进度：{doneCount} / {totalCount} 已完成</span>
-              <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>⌥[ / ⌥] 切换</span>
+              <span>{tx(`进度：${doneCount} / ${totalCount} 已完成`, `Progress: ${doneCount} / ${totalCount} done`)}</span>
+              <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>{tx('⌥[ / ⌥] 切换', '⌥[ / ⌥] step')}</span>
             </div>
             <div className="progress-track">
               <div
@@ -634,7 +653,7 @@ export function CurriculumPanel({
                       type="button"
                       className="btn-ghost"
                       style={{ marginTop: 1 }}
-                      title={`当前状态：${step.status}，点击切换`}
+                      title={tx(`当前状态：${step.status}，点击切换`, `Status: ${step.status} (click to cycle)`)}
                       onClick={(e) => {
                         e.stopPropagation();
                         onTogglePlanStepStatus(step.id, NEXT_STATUS[step.status]);
@@ -697,7 +716,7 @@ export function CurriculumPanel({
                           }}
                         >
                           <MessageSquarePlus size={11} />
-                          向 AI 提问此疑问
+                          {tx('向 AI 提问此疑问', 'Ask AI about this')}
                         </button>
                       )}
                     </div>
@@ -720,7 +739,7 @@ export function CurriculumPanel({
                       type="button"
                       className="btn-ghost"
                       style={{ marginTop: 1 }}
-                      title={`状态：${item.status}，点击切换`}
+                      title={tx(`状态：${item.status}，点击切换`, `Status: ${item.status} (click to cycle)`)}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleGuideItemStatus(item.id, NEXT_STATUS[item.status]);
@@ -734,7 +753,7 @@ export function CurriculumPanel({
                           #{item.orderIndex} · L{item.layer}
                         </span>
                         <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          被引用 {item.inDegree} · {item.lineCount} 行
+                          {tx(`被引用 ${item.inDegree} · ${item.lineCount} 行`, `Refs ${item.inDegree} · ${item.lineCount} lines`)}
                         </span>
                       </div>
                       <div
@@ -779,7 +798,7 @@ export function CurriculumPanel({
                               type="button"
                               className="explain-chip"
                               style={{ fontSize: 10.5, padding: '1px 5px', fontFamily: 'var(--font-mono)' }}
-                              title={`跳转到 ${item.filePath}:${sym.line}`}
+                              title={tx(`跳转到 ${item.filePath}:${sym.line}`, `Jump to ${item.filePath}:${sym.line}`)}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSelectGuideItem(item, sym.line);
@@ -813,7 +832,7 @@ export function CurriculumPanel({
                           }}
                         >
                           <MessageSquarePlus size={11} />
-                          向 AI 提问此疑问
+                          {tx('向 AI 提问此疑问', 'Ask AI about this')}
                         </button>
                       )}
                     </div>
@@ -824,7 +843,10 @@ export function CurriculumPanel({
         </div>
       ) : (
         <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: '6px 2px' }}>
-          还没有阅读路线。展开上方「新建阅读路线」，可选择 AI 步骤精读、横切专题或 AST 依赖图零 Token 秒算顺序。
+          {tx(
+            '还没有阅读路线。展开上方「新建阅读路线」，可选择 AI 步骤精读、横切专题或 AST 依赖图零 Token 秒算顺序。',
+            'No reading routes yet. Expand "New Reading Route" above to generate an AI plan or instant AST dependency guide.'
+          )}
         </div>
       )}
     </div>

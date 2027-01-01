@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveBundledResource } from './runtime.js';
 
 export interface PySymbol {
   name: string;
@@ -46,10 +46,13 @@ export interface ComputedGuideResult {
 }
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPT_PATH = [
-  path.resolve(SCRIPT_DIR, 'scripts/py_dep_graph.py'),
-  path.resolve(SCRIPT_DIR, '../scripts/py_dep_graph.py'),
-].find((p) => fs.existsSync(p)) ?? path.resolve(SCRIPT_DIR, '../scripts/py_dep_graph.py');
+
+function getPyDepScriptPath(): string {
+  return (
+    resolveBundledResource(['scripts/py_dep_graph.py'], SCRIPT_DIR) ??
+    path.resolve(SCRIPT_DIR, '../scripts/py_dep_graph.py')
+  );
+}
 
 const UTILITY_HINT_RE =
   /(^|\/)(logger|exceptions|envs|version|typing|types|constants|logging_utils)\b/i;
@@ -62,7 +65,7 @@ export function extractPyDepGraph(
 ): Promise<PyDepGraph> {
   return new Promise((resolve, reject) => {
     const pyBin = process.env.PYTHON_BIN || 'python3';
-    const child = spawn(pyBin, [SCRIPT_PATH], {
+    const child = spawn(pyBin, [getPyDepScriptPath()], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

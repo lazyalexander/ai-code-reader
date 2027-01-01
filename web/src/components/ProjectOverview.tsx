@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { isTauriDesktop, revealInFinder } from '../desktop';
+import { useI18n } from '../i18n';
 import type {
   Annotation,
   AttachmentMode,
@@ -74,6 +75,7 @@ export function ProjectOverview({
   onProjectUpdated,
   onNotify,
 }: ProjectOverviewProps) {
+  const { tx } = useI18n();
   const allSteps = [
     ...plans.flatMap((p) =>
       p.steps.map((s) => ({
@@ -177,8 +179,14 @@ export function ProjectOverview({
       refreshAttachments();
       onNotify?.(
         mode === 'repo_local'
-          ? `已切换至项目内 .codereader/（已自动配置 .git/info/exclude）`
-          : `已切换至外置按项目分目录（源码保持完全只读）`
+          ? tx(
+              '已切换至项目内 .codereader/（已自动配置 .git/info/exclude）',
+              'Switched to repo-local .codereader/ (added to .git/info/exclude)'
+            )
+          : tx(
+              '已切换至外置按项目分目录（源码保持完全只读）',
+              'Switched to external per-project directory (repo stays strictly read-only)'
+            )
       );
     } catch (err) {
       onNotify?.((err as Error).message);
@@ -203,8 +211,8 @@ export function ProjectOverview({
       refreshAttachments();
       onNotify?.(
         savedCount > 0
-          ? `已归档 ${savedCount} 份计划/图表到项目附件目录`
-          : '当前暂无可归档的计划或图表'
+          ? tx(`已归档 ${savedCount} 份计划/图表到项目附件目录`, `Archived ${savedCount} plans/diagrams`)
+          : tx('当前暂无可归档的计划或图表', 'No plans or diagrams to archive')
       );
     } catch (err) {
       onNotify?.((err as Error).message);
@@ -234,46 +242,48 @@ export function ProjectOverview({
             style={{ fontSize: 12 }}
           >
             <Search size={13} />
-            快速找文件 (⌘P)
+            {tx('快速找文件 (⌘P)', 'Quick Open (⌘P)')}
           </button>
         </div>
 
         {/* Summary Stat Cards */}
         <div className="overview-stats-grid">
           <div className="overview-stat-card">
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>路线总进度</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{tx('路线总进度', 'Route Progress')}</span>
             <span style={{ fontSize: 22, fontWeight: 700, color: 'var(--accent)', fontFamily: 'var(--font-mono)' }}>
               {doneCount}/{allSteps.length}
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              {plans.length + fileGuides.length} 条阅读路线
+              {tx(`${plans.length + fileGuides.length} 条阅读路线`, `${plans.length + fileGuides.length} reading routes`)}
             </span>
           </div>
           <div className="overview-stat-card">
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>待解决疑问</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{tx('待解决疑问', 'Open Questions')}</span>
             <span style={{ fontSize: 22, fontWeight: 700, color: questionItems.length > 0 ? 'var(--amber)' : 'var(--green)', fontFamily: 'var(--font-mono)' }}>
               {questionItems.length}
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              标记为「疑问」的步骤
+              {tx('标记为「疑问」的步骤', 'Steps marked as question')}
             </span>
           </div>
           <div className="overview-stat-card">
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>行内注释与笔记</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{tx('行内注释与笔记', 'Annotations & Notes')}</span>
             <span style={{ fontSize: 22, fontWeight: 700, color: 'var(--green)', fontFamily: 'var(--font-mono)' }}>
               {annotations.length}
             </span>
             <span style={{ fontSize: 11, color: staleAnns.length > 0 ? 'var(--amber)' : 'var(--text-muted)' }}>
-              {staleAnns.length > 0 ? `${staleAnns.length} 条需核对` : '锚点状态正常'}
+              {staleAnns.length > 0
+                ? tx(`${staleAnns.length} 条需核对`, `${staleAnns.length} need review`)
+                : tx('锚点状态正常', 'All anchors aligned')}
             </span>
           </div>
           <div className="overview-stat-card">
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>图表与问答</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{tx('图表与问答', 'Diagrams & Q&A')}</span>
             <span style={{ fontSize: 22, fontWeight: 700, color: 'var(--text)', fontFamily: 'var(--font-mono)' }}>
               {diagrams.length} / {qaMessages.length}
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              架构图 / 伴读问答
+              {tx('架构图 / 伴读问答', 'Diagrams / Q&A turns')}
             </span>
           </div>
         </div>
@@ -284,7 +294,7 @@ export function ProjectOverview({
             <div className="overview-section-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <ShieldCheck size={14} color="var(--accent)" />
-                版本健康
+                {tx('版本健康', 'Version Health')}
                 {staleness.currentCommit && (
                   <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', fontWeight: 400 }}>
                     @{staleness.currentCommit.slice(0, 7)}
@@ -305,7 +315,9 @@ export function ProjectOverview({
                       fontWeight: 500,
                     }}
                   >
-                    {totalStale > 0 ? `${totalStale} 项已过期` : '全部最新或未改动'}
+                    {totalStale > 0
+                      ? tx(`${totalStale} 项已过期`, `${totalStale} stale items`)
+                      : tx('全部最新或未改动', 'All fresh or unchanged')}
                   </span>
                 );
               })()}
@@ -313,10 +325,10 @@ export function ProjectOverview({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 8 }}>
               {(
                 [
-                  ['阅读计划', staleness.plans],
-                  ['文件导读', staleness.fileGuides],
-                  ['伴读问答', staleness.qaMessages],
-                  ['架构图表', staleness.diagrams],
+                  [tx('阅读计划', 'Plans'), staleness.plans],
+                  [tx('文件导读', 'File Guides'), staleness.fileGuides],
+                  [tx('伴读问答', 'Q&A'), staleness.qaMessages],
+                  [tx('架构图表', 'Diagrams'), staleness.diagrams],
                 ] as const
               ).map(([label, counts]) => (
                 <div key={label} className="overview-item-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
@@ -325,12 +337,12 @@ export function ProjectOverview({
                     <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>{counts.total}</span>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
-                    <span style={{ color: 'var(--green)' }}>最新 {counts.current}</span>
-                    <span>未改 {counts.unchanged}</span>
+                    <span style={{ color: 'var(--green)' }}>{tx(`最新 ${counts.current}`, `Fresh ${counts.current}`)}</span>
+                    <span>{tx(`未改 ${counts.unchanged}`, `Clean ${counts.unchanged}`)}</span>
                     <span style={{ color: counts.stale > 0 ? 'var(--amber)' : 'var(--text-muted)' }}>
-                      过期 {counts.stale}
+                      {tx(`过期 ${counts.stale}`, `Stale ${counts.stale}`)}
                     </span>
-                    {counts.unknown > 0 && <span>未知 {counts.unknown}</span>}
+                    {counts.unknown > 0 && <span>{tx(`未知 ${counts.unknown}`, `Unknown ${counts.unknown}`)}</span>}
                   </div>
                 </div>
               ))}
@@ -348,8 +360,14 @@ export function ProjectOverview({
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <AlertTriangle size={15} />
                 {commitChanged
-                  ? `仓库 HEAD 已从 ${project.pinnedCommit ?? '?'} 变更为 ${gitInfo?.commit ?? '?'}`
-                  : `发现 ${staleAnns.length} 条代码已变更的注释`}
+                  ? tx(
+                      `仓库 HEAD 已从 ${project.pinnedCommit ?? '?'} 变更为 ${gitInfo?.commit ?? '?'}`,
+                      `Repo HEAD changed from ${project.pinnedCommit ?? '?'} to ${gitInfo?.commit ?? '?'}`
+                    )
+                  : tx(
+                      `发现 ${staleAnns.length} 条代码已变更的注释`,
+                      `${staleAnns.length} annotations have code changes`
+                    )}
               </span>
               <button
                 type="button"
@@ -358,7 +376,7 @@ export function ProjectOverview({
                 onClick={onPinCommit}
               >
                 <GitCommitHorizontal size={13} />
-                一键校准基线
+                {tx('一键校准基线', 'Sync Baseline')}
               </button>
             </div>
             {staleAnns.slice(0, 5).map((ann) => (
@@ -375,7 +393,7 @@ export function ProjectOverview({
                   style={{ fontSize: 11, padding: '2px 8px' }}
                   onClick={() => onOpenFileLine(ann.filePath, ann.startLine)}
                 >
-                  去核对
+                  {tx('去核对', 'Review')}
                 </button>
               </div>
             ))}
@@ -387,14 +405,14 @@ export function ProjectOverview({
           <div className="overview-section-title">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Clock size={14} color="var(--accent)" />
-              继续上次阅读
+              {tx('继续上次阅读', 'Continue Reading')}
             </span>
           </div>
           {currentReading && (
             <div className="overview-item-row" style={{ borderColor: 'rgba(96, 165, 250, 0.35)' }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
-                  正在阅读 · {currentReading.routeTitle}
+                  {tx(`正在阅读 · ${currentReading.routeTitle}`, `Reading · ${currentReading.routeTitle}`)}
                 </div>
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text)' }}>
                   {currentReading.filePath}
@@ -413,7 +431,7 @@ export function ProjectOverview({
                   )
                 }
               >
-                继续
+                {tx('继续', 'Resume')}
                 <ArrowRight size={12} />
               </button>
             </div>
@@ -450,7 +468,10 @@ export function ProjectOverview({
           ) : (
             !currentReading && (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                还没有浏览记录，按 <code>⌘P</code> 或从左侧文件树打开任意源码开始阅读。
+                {tx(
+                  '还没有浏览记录，按 ⌘P 或从左侧文件树打开任意源码开始阅读。',
+                  'No recent history yet. Press ⌘P or pick a file from the tree to start.'
+                )}
               </div>
             )
           )}
@@ -461,12 +482,15 @@ export function ProjectOverview({
           <div className="overview-section-title">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Compass size={14} color="var(--accent)" />
-              阅读路线进度 ({plans.length + fileGuides.length})
+              {tx(`阅读路线进度 (${plans.length + fileGuides.length})`, `Reading Routes (${plans.length + fileGuides.length})`)}
             </span>
           </div>
           {plans.length === 0 && fileGuides.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              暂无阅读路线。可在左侧「路线」tab 创建 AI 步骤精读、横切专题或 AST 依赖排序。
+              {tx(
+                '暂无阅读路线。可在左侧「路线」tab 创建 AI 步骤精读、横切专题或 AST 依赖排序。',
+                'No reading routes yet. Open the Routes tab on the left to create a plan or AST guide.'
+              )}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -478,10 +502,10 @@ export function ProjectOverview({
                   <div key={p.id} className="overview-item-row">
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        [步骤精读] {p.title}
+                        {tx('[步骤精读]', '[Plan]')} {p.title}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                        已完成 {done} / {p.steps.length} 步 ({pct}%)
+                        {tx(`已完成 ${done} / ${p.steps.length} 步 (${pct}%)`, `${done} / ${p.steps.length} steps (${pct}%)`)}
                       </div>
                       <div className="progress-track" style={{ maxWidth: 320 }}>
                         <div className="progress-fill" style={{ width: `${pct}%` }} />
@@ -493,7 +517,7 @@ export function ProjectOverview({
                       style={{ fontSize: 11.5, padding: '3px 9px', flexShrink: 0 }}
                       onClick={() => onActivateRoute(`plan:${p.id}`, next?.filePath, next?.startLine ?? 1)}
                     >
-                      继续下一步
+                      {tx('继续下一步', 'Continue')}
                       <ArrowRight size={12} />
                     </button>
                   </div>
@@ -507,10 +531,10 @@ export function ProjectOverview({
                   <div key={g.id} className="overview-item-row">
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        [文件路线] {g.title}
+                        {tx('[文件路线]', '[Guide]')} {g.title}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                        已完成 {done} / {g.items.length} 文件 ({pct}%)
+                        {tx(`已完成 ${done} / ${g.items.length} 文件 (${pct}%)`, `${done} / ${g.items.length} files (${pct}%)`)}
                       </div>
                       <div className="progress-track" style={{ maxWidth: 320 }}>
                         <div className="progress-fill" style={{ width: `${pct}%` }} />
@@ -524,7 +548,7 @@ export function ProjectOverview({
                         onActivateRoute(`guide:${g.id}`, next?.filePath, next?.symbols[0]?.line ?? 1)
                       }
                     >
-                      继续下一步
+                      {tx('继续下一步', 'Continue')}
                       <ArrowRight size={12} />
                     </button>
                   </div>
@@ -540,7 +564,7 @@ export function ProjectOverview({
             <div className="overview-section-title" style={{ color: 'var(--amber)' }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <HelpCircle size={14} />
-                待解决疑问池 ({questionItems.length})
+                {tx(`待解决疑问池 (${questionItems.length})`, `Open Questions (${questionItems.length})`)}
               </span>
             </div>
             {questionItems.map((q) => (
@@ -562,7 +586,7 @@ export function ProjectOverview({
                     style={{ fontSize: 11, padding: '2px 7px' }}
                     onClick={() => onOpenFileLine(q.filePath, q.startLine ?? 1)}
                   >
-                    跳转代码
+                    {tx('跳转代码', 'Open')}
                   </button>
                   <button
                     type="button"
@@ -580,7 +604,7 @@ export function ProjectOverview({
                     }
                   >
                     <MessageSquarePlus size={11} />
-                    问 AI
+                    {tx('问 AI', 'Ask AI')}
                   </button>
                   <button
                     type="button"
@@ -589,7 +613,7 @@ export function ProjectOverview({
                     onClick={() => onMarkQuestionDone(q.kind, q.id)}
                   >
                     <CheckCircle2 size={11} />
-                    已读
+                    {tx('已读', 'Done')}
                   </button>
                 </div>
               </div>
@@ -603,12 +627,15 @@ export function ProjectOverview({
             <div className="overview-section-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <BookmarkCheck size={14} color="var(--green)" />
-                最近沉淀的笔记 ({recentAnns.length})
+                {tx(`最近沉淀的笔记 (${recentAnns.length})`, `Recent Notes (${recentAnns.length})`)}
               </span>
             </div>
             {recentAnns.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                暂无笔记。框选代码按 <code>⌘⇧M</code> 即可记下你的理解。
+                {tx(
+                  '暂无笔记。框选代码按 ⌘⇧M 即可记下你的理解。',
+                  'No notes yet. Select code and press ⌘⇧M to add one.'
+                )}
               </div>
             ) : (
               recentAnns.map((ann) => (
@@ -634,12 +661,15 @@ export function ProjectOverview({
             <div className="overview-section-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Network size={14} color="var(--accent)" />
-                架构图快捷入口 ({diagrams.length})
+                {tx(`架构图快捷入口 (${diagrams.length})`, `Diagrams (${diagrams.length})`)}
               </span>
             </div>
             {diagrams.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                暂无图表。打开右侧「图表」tab 可一键生成 AST 依赖图。
+                {tx(
+                  '暂无图表。打开右侧「图表」tab 可一键生成 AST 依赖图。',
+                  'No diagrams yet. Open the Diagrams tab on the right to generate an AST dependency graph.'
+                )}
               </div>
             ) : (
               diagrams.slice(0, 5).map((d) => (
@@ -664,7 +694,7 @@ export function ProjectOverview({
             <div className="overview-section-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <FolderArchive size={14} color="var(--accent)" />
-                项目附件与存储策略
+                {tx('项目附件与存储策略', 'Attachments & Storage')}
               </span>
               <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <button
@@ -673,9 +703,12 @@ export function ProjectOverview({
                   style={{ fontSize: 11, padding: '2px 8px' }}
                   disabled={attachmentBusy}
                   onClick={() => void handleAttachmentModeChange('external')}
-                  title="默认推荐：统一放在 ~/.codereader/projects/<项目>/，不污染上游源码 Git 状态"
+                  title={tx(
+                    '默认推荐：统一放在 ~/.codereader/projects/<项目>/，不污染上游源码 Git 状态',
+                    'Recommended: store under ~/.codereader/projects/<name>/ without touching repo Git status'
+                  )}
                 >
-                  外置分目录（推荐）
+                  {tx('外置分目录（推荐）', 'External (Recommended)')}
                 </button>
                 {!project.rootPath.startsWith('github://') && (
                   <button
@@ -684,9 +717,12 @@ export function ProjectOverview({
                     style={{ fontSize: 11, padding: '2px 8px' }}
                     disabled={attachmentBusy}
                     onClick={() => void handleAttachmentModeChange('repo_local')}
-                    title="存放在该项目目录下 .codereader/，并自动加入 .git/info/exclude"
+                    title={tx(
+                      '存放在该项目目录下 .codereader/，并自动加入 .git/info/exclude',
+                      'Store inside <repo>/.codereader/ and add to .git/info/exclude'
+                    )}
                   >
-                    项目内 .codereader/
+                    {tx('项目内 .codereader/', 'Repo-local .codereader/')}
                   </button>
                 )}
                 {(plans.length > 0 || diagrams.length > 0) && (
@@ -696,17 +732,21 @@ export function ProjectOverview({
                     style={{ fontSize: 11, padding: '2px 8px' }}
                     disabled={attachmentBusy}
                     onClick={() => void handleArchiveAllAttachments()}
-                    title="将已生成的阅读计划与图表导出归档到当前附件目录"
+                    title={tx(
+                      '将已生成的阅读计划与图表导出归档到当前附件目录',
+                      'Archive generated plans and diagrams to the attachment directory'
+                    )}
                   >
                     <Save size={11} />
-                    归档计划与图表
+                    {tx('归档计划与图表', 'Archive Plans & Diagrams')}
                   </button>
                 )}
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-                附件目录：{attachmentInfo.attachmentDir}
+                {tx('附件目录：', 'Directory: ')}
+                {attachmentInfo.attachmentDir}
               </span>
               {isTauriDesktop() && (
                 <button
@@ -716,13 +756,16 @@ export function ProjectOverview({
                   onClick={() => void revealInFinder(attachmentInfo.attachmentDir)}
                 >
                   <FolderOpen size={11} />
-                  在 Finder 中打开
+                  {tx('在 Finder 中打开', 'Reveal in Finder')}
                 </button>
               )}
             </div>
             {attachmentInfo.files.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                暂无已保存的附件文件。导出伴读层（Overlay）或点击「归档计划与图表」后将保存在此目录。
+                {tx(
+                  '暂无已保存的附件文件。导出伴读层（Overlay）或点击「归档计划与图表」后将保存在此目录。',
+                  'No archived attachment files yet. Export an overlay or click "Archive Plans & Diagrams".'
+                )}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

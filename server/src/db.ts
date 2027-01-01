@@ -15,6 +15,7 @@ import type {
   FileGuide,
   FileGuideItem,
   GuideMode,
+  HarnessConfig,
   OverlayAnnotationEntry,
   OverlayLayer,
   PlanStep,
@@ -140,11 +141,20 @@ export class ReaderDatabase {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         root_path TEXT NOT NULL UNIQUE,
+        harness_id TEXT,
         agy_conversation_id TEXT,
         pinned_commit TEXT,
         attachment_mode TEXT NOT NULL DEFAULT 'external',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harness_sessions (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        harness_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, harness_id)
       );
 
       CREATE TABLE IF NOT EXISTS app_settings (
@@ -323,6 +333,16 @@ export class ReaderDatabase {
     if (!cols.some((c) => c.name === 'attachment_mode')) {
       this.db.exec("ALTER TABLE projects ADD COLUMN attachment_mode TEXT NOT NULL DEFAULT 'external'");
     }
+    if (!cols.some((c) => c.name === 'harness_id')) {
+      this.db.exec('ALTER TABLE projects ADD COLUMN harness_id TEXT');
+    }
+    // Backfill legacy agy_conversation_id into per-harness sessions table
+    this.db.exec(`
+      INSERT OR IGNORE INTO harness_sessions (project_id, harness_id, session_id, updated_at)
+        SELECT id, 'agy', agy_conversation_id, updated_at
+        FROM projects
+        WHERE agy_conversation_id IS NOT NULL AND agy_conversation_id != '';
+    `);
     const ovCols = this.db.prepare('PRAGMA table_info(overlay_layers)').all() as Array<{ name: string }>;
     if (!ovCols.some((c) => c.name === 'remote_url')) {
       this.db.exec('ALTER TABLE overlay_layers ADD COLUMN remote_url TEXT');
@@ -422,9 +442,75 @@ export class ReaderDatabase {
   }
 
   setProjectConversationId(projectId: string, conversationId: string): void {
+    this.setProjectHarnessSession(projectId, 'agy', conversationId);
+  }
+
+  getProjectHarnessSession(projectId: string, harnessId: string): string | null {
+    const row = this.db
+      .prepare('SELECT session_id FROM harness_sessions WHERE project_id = ? AND harness_id = ?')
+      .get(projectId, harnessId) as { session_id: string } | undefined;
+    if (row?.session_id) return row.session_id;
+    if (harnessId === 'agy') {
+      return this.getProject(projectId)?.agyConversationId ?? null;
+    }
+    return null;
+  }
+
+  setProjectHarnessSession(projectId: string, harnessId: string, sessionId: string): void {
+    const now = nowIso();
     this.db
-      .prepare('UPDATE projects SET agy_conversation_id = ?, updated_at = ? WHERE id = ?')
-      .run(conversationId, nowIso(), projectId);
+      .prepare(
+        `INSERT INTO harness_sessions (project_id, harness_id, session_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id, harness_id) DO UPDATE SET
+           session_id = excluded.session_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(projectId, harnessId, sessionId, now);
+    if (harnessId === 'agy') {
+      this.db
+        .prepare('UPDATE projects SET agy_conversation_id = ?, updated_at = ? WHERE id = ?')
+        .run(sessionId, now, projectId);
+    }
+  }
+
+  setProjectHarnessId(projectId: string, harnessId: string | null): Project | null {
+    const normalized = harnessId && harnessId.trim() ? harnessId.trim() : null;
+    this.db
+      .prepare('UPDATE projects SET harness_id = ?, updated_at = ? WHERE id = ?')
+      .run(normalized, nowIso(), projectId);
+    return this.getProject(projectId);
+  }
+
+  getProjectHandoffSummary(projectId: string): string | null {
+    const plans = this.listReadingPlans(projectId);
+    const annotations = this.listAnnotations(projectId);
+    const qa = this.listQaMessages(projectId, 4);
+    if (plans.length === 0 && annotations.length === 0 && qa.length === 0) {
+      return null;
+    }
+    const lines: string[] = ['[Prior Study Context from Previous Sessions]'];
+    if (plans.length > 0) {
+      const latest = plans[0];
+      const done = latest.steps.filter((s) => s.status === 'done').length;
+      lines.push(
+        `- Active Reading Plan: "${latest.title}" (${done}/${latest.steps.length} steps done)`
+      );
+    }
+    if (annotations.length > 0) {
+      const files = Array.from(new Set(annotations.map((a) => a.filePath))).slice(0, 6);
+      lines.push(
+        `- Existing Virtual Annotations (${annotations.length}): ${files.join(', ')}`
+      );
+    }
+    if (qa.length > 0) {
+      lines.push('- Recent Q&A Topics:');
+      for (const msg of qa.slice(-2)) {
+        const snippet = msg.answerMd.replace(/\s+/g, ' ').slice(0, 180);
+        lines.push(`  * Q: ${msg.question.slice(0, 120)} -> ${snippet}`);
+      }
+    }
+    return lines.join('\n');
   }
 
   setProjectPinnedCommit(projectId: string, commit: string | null): Project | null {
@@ -453,6 +539,12 @@ export class ReaderDatabase {
     const attachRow = this.db
       .prepare("SELECT value_json FROM app_settings WHERE key = 'attachmentsRoot'")
       .get() as { value_json: string } | undefined;
+    const harnessRow = this.db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'defaultHarnessId'")
+      .get() as { value_json: string } | undefined;
+    const customHarnessesRow = this.db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'customHarnesses'")
+      .get() as { value_json: string } | undefined;
 
     let workspaceRoots: string[];
     if (rootsRow) {
@@ -478,7 +570,29 @@ export class ReaderDatabase {
       }
     }
 
-    return { workspaceRoots, attachmentsRoot };
+    let defaultHarnessId = 'agy';
+    if (harnessRow) {
+      try {
+        const parsed = JSON.parse(harnessRow.value_json);
+        if (typeof parsed === 'string' && parsed.trim()) defaultHarnessId = parsed.trim();
+      } catch {
+        // keep default
+      }
+    }
+
+    let customHarnesses: HarnessConfig[] = [];
+    if (customHarnessesRow) {
+      try {
+        const parsed = JSON.parse(customHarnessesRow.value_json);
+        if (Array.isArray(parsed)) {
+          customHarnesses = parsed.filter(isValidCustomHarness);
+        }
+      } catch {
+        customHarnesses = [];
+      }
+    }
+
+    return { workspaceRoots, attachmentsRoot, defaultHarnessId, customHarnesses };
   }
 
   updateAppSettings(patch: Partial<AppSettings>): AppSettings {
@@ -499,6 +613,20 @@ export class ReaderDatabase {
       patch.attachmentsRoot !== undefined && patch.attachmentsRoot.trim()
         ? path.resolve(patch.attachmentsRoot.trim())
         : current.attachmentsRoot;
+    const nextDefaultHarnessId =
+      patch.defaultHarnessId !== undefined && patch.defaultHarnessId.trim()
+        ? patch.defaultHarnessId.trim()
+        : current.defaultHarnessId;
+    const nextCustomHarnesses =
+      patch.customHarnesses !== undefined
+        ? patch.customHarnesses.filter(isValidCustomHarness).map((h) => ({
+            ...h,
+            id: h.id.trim(),
+            name: h.name.trim(),
+            command: h.command.trim(),
+            builtin: false,
+          }))
+        : current.customHarnesses;
 
     const upsert = this.db.prepare(
       `INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)
@@ -506,8 +634,15 @@ export class ReaderDatabase {
     );
     upsert.run('workspaceRoots', JSON.stringify(nextRoots), now);
     upsert.run('attachmentsRoot', JSON.stringify(nextAttachmentsRoot), now);
+    upsert.run('defaultHarnessId', JSON.stringify(nextDefaultHarnessId), now);
+    upsert.run('customHarnesses', JSON.stringify(nextCustomHarnesses), now);
 
-    return { workspaceRoots: nextRoots, attachmentsRoot: nextAttachmentsRoot };
+    return {
+      workspaceRoots: nextRoots,
+      attachmentsRoot: nextAttachmentsRoot,
+      defaultHarnessId: nextDefaultHarnessId,
+      customHarnesses: nextCustomHarnesses,
+    };
   }
 
   updateAnnotationLines(id: string, startLine: number, endLine: number): Annotation | null {
@@ -1488,11 +1623,27 @@ export class ReaderDatabase {
   }
 }
 
+function isValidCustomHarness(h: unknown): h is HarnessConfig {
+  if (!h || typeof h !== 'object') return false;
+  const obj = h as Record<string, unknown>;
+  return (
+    typeof obj.id === 'string' &&
+    obj.id.trim().length > 0 &&
+    typeof obj.name === 'string' &&
+    obj.name.trim().length > 0 &&
+    typeof obj.command === 'string' &&
+    obj.command.trim().length > 0 &&
+    Array.isArray(obj.argsTemplate) &&
+    obj.argsTemplate.every((a) => typeof a === 'string')
+  );
+}
+
 function mapProject(row: Record<string, unknown>): Project {
   return {
     id: String(row.id),
     name: String(row.name),
     rootPath: String(row.root_path),
+    harnessId: row.harness_id ? String(row.harness_id) : null,
     agyConversationId: row.agy_conversation_id ? String(row.agy_conversation_id) : null,
     pinnedCommit: row.pinned_commit ? String(row.pinned_commit) : null,
     attachmentMode: row.attachment_mode === 'repo_local' ? 'repo_local' : 'external',

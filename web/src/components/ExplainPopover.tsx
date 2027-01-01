@@ -2,6 +2,7 @@ import { BookmarkPlus, Loader2, PencilLine, Send, Sparkles, Square, X } from 'lu
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { api, type ExplainPreset } from '../api';
+import { useI18n } from '../i18n';
 import type { CodeSelection } from './CodeViewer';
 import { ModelSelect } from './ModelSelect';
 
@@ -16,6 +17,7 @@ interface ExplainPopoverProps {
   selection: CodeSelection;
   anchor: { top: number; left: number };
   annotating?: boolean;
+  harnessName?: string;
   model: string;
   onModelChange: (model: string) => void;
   customModels: string[];
@@ -48,6 +50,7 @@ export function ExplainPopover({
   selection,
   anchor,
   annotating,
+  harnessName = 'agy',
   model,
   onModelChange,
   customModels,
@@ -59,9 +62,16 @@ export function ExplainPopover({
   onPinAnnotation,
   onClose,
 }: ExplainPopoverProps) {
+  const { locale, tx } = useI18n();
+  const presets: Array<{ id: Exclude<ExplainPreset, 'custom'>; label: string }> = [
+    { id: 'explain', label: tx('解释这段', 'Explain') },
+    { id: 'why', label: tx('为什么这样写', 'Why this way') },
+    { id: 'callers', label: tx('谁调用它', 'Callers') },
+    { id: 'dataflow', label: tx('数据怎么流动', 'Data flow') },
+  ];
   const [expanded, setExpanded] = useState(false);
   const [mode, setMode] = useState<'explain' | 'note'>('explain');
-  const defaultNoteTitle = `L${selection.startLine}-${selection.endLine} 笔记`;
+  const defaultNoteTitle = tx(`L${selection.startLine}-${selection.endLine} 笔记`, `L${selection.startLine}-${selection.endLine} Note`);
   const [noteTitle, setNoteTitle] = useState(defaultNoteTitle);
   const [noteBody, setNoteBody] = useState('');
   const [savingNote, setSavingNote] = useState(false);
@@ -97,7 +107,7 @@ export function ExplainPopover({
       setError(null);
       setPinnedIdx({});
       setMode('explain');
-      setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+      setNoteTitle(tx(`L${selection.startLine}-${selection.endLine} 笔记`, `L${selection.startLine}-${selection.endLine} Note`));
       setNoteBody('');
     }
   }, [projectId, selKey, expanded, selection.startLine, selection.endLine]);
@@ -105,7 +115,7 @@ export function ExplainPopover({
   useEffect(() => {
     if (noteTriggerSeq && noteTriggerSeq > 0) {
       setMode('note');
-      setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+      setNoteTitle(tx(`L${selection.startLine}-${selection.endLine} 笔记`, `L${selection.startLine}-${selection.endLine} Note`));
       setNoteBody('');
       setError(null);
       updateExpanded(true);
@@ -151,14 +161,14 @@ export function ExplainPopover({
     const label =
       preset === 'custom'
         ? customQuestion!.trim()
-        : PRESETS.find((p) => p.id === preset)?.label ?? '解释这段';
+        : presets.find((p) => p.id === preset)?.label ?? tx('解释这段', 'Explain');
 
     updateExpanded(true);
     setLoading(true);
     setError(null);
     setActiveQuestion(label);
     setStreamingText('');
-    setStatus('正在分析代码上下文...');
+    setStatus(tx('正在分析代码上下文...', 'Analyzing code context...'));
 
     let finalAnswer = '';
     let isCached = false;
@@ -174,14 +184,15 @@ export function ExplainPopover({
           preset,
           question: customQuestion,
           model,
+          locale,
           history: historyPayload.length ? historyPayload : undefined,
         },
         (ev) => {
           if (abortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setStatus(`agy 核实仓库中：${ev.stepType ?? 'step'}`);
+            setStatus(tx(`${harnessName} 核实仓库中：${ev.stepType ?? 'step'}`, `${harnessName} inspecting: ${ev.stepType ?? 'step'}`));
           } else if (ev.type === 'delta' && ev.text) {
-            setStatus('正在生成解释...');
+            setStatus(tx('正在生成解释...', 'Generating explanation...'));
             finalAnswer += ev.text;
             setStreamingText(finalAnswer);
           } else if (ev.type === 'result') {
@@ -244,7 +255,7 @@ export function ExplainPopover({
         startLine: selection.startLine,
         endLine: selection.endLine,
         codeSnippet: selection.selectedText,
-        title: noteTitle.trim() || `L${selection.startLine}-${selection.endLine} 笔记`,
+        title: noteTitle.trim() || tx(`L${selection.startLine}-${selection.endLine} 笔记`, `L${selection.startLine}-${selection.endLine} Note`),
         contentMd: trimmedBody,
         sourceType: 'user_note',
       });
@@ -268,9 +279,9 @@ export function ExplainPopover({
       >
         <span style={{ color: 'var(--accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4, paddingLeft: 4 }}>
           <Sparkles size={12} />
-          解释选区
+          {tx('解释选区', 'Explain')}
         </span>
-        {PRESETS.map((p) => (
+        {presets.map((p) => (
           <button
             key={p.id}
             type="button"
@@ -291,7 +302,7 @@ export function ExplainPopover({
             updateExpanded(true);
           }}
         >
-          自由提问...
+          {tx('自由提问...', 'Ask...')}
         </button>
         <button
           type="button"
@@ -299,14 +310,14 @@ export function ExplainPopover({
           style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
           onClick={() => {
             setMode('note');
-            setNoteTitle(`L${selection.startLine}-${selection.endLine} 笔记`);
+            setNoteTitle(tx(`L${selection.startLine}-${selection.endLine} 笔记`, `L${selection.startLine}-${selection.endLine} Note`));
             setNoteBody('');
             setError(null);
             updateExpanded(true);
           }}
         >
           <PencilLine size={11} />
-          写笔记
+          {tx('写笔记', 'Add note')}
         </button>
         {onAnnotateSelection && (
           <button
@@ -315,7 +326,7 @@ export function ExplainPopover({
             disabled={annotating}
             onClick={() => onAnnotateSelection(selection)}
           >
-            {annotating ? '加注中...' : '生成行内注释'}
+            {annotating ? tx('加注中...', 'Annotating...') : tx('生成行内注释', 'Annotate')}
           </button>
         )}
       </div>
@@ -346,7 +357,7 @@ export function ExplainPopover({
               }}
               title={`${selection.filePath}:${selection.startLine}-${selection.endLine}`}
             >
-              写笔记 · {selection.filePath.split('/').pop()}:L{selection.startLine}-{selection.endLine}
+              {tx('写笔记', 'Note')} · {selection.filePath.split('/').pop()}:L{selection.startLine}-{selection.endLine}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -357,12 +368,12 @@ export function ExplainPopover({
               onClick={() => setMode('explain')}
             >
               <Sparkles size={11} />
-              切换到 AI 解释
+              {tx('切换到 AI 解释', 'Switch to AI Explain')}
             </button>
             <button
               type="button"
               className="btn-ghost"
-              title="关闭 (Esc)"
+              title={tx('关闭 (Esc)', 'Close (Esc)')}
               onClick={onClose}
             >
               <X size={14} />
@@ -373,7 +384,7 @@ export function ExplainPopover({
           <input
             className="input"
             style={{ width: '100%', fontSize: 12.5 }}
-            placeholder="笔记标题"
+            placeholder={tx('笔记标题', 'Note title')}
             value={noteTitle}
             onChange={(e) => setNoteTitle(e.target.value)}
             onKeyDown={(e) => {
@@ -390,7 +401,10 @@ export function ExplainPopover({
             autoFocus
             className="textarea"
             style={{ minHeight: 110, fontSize: 12.5 }}
-            placeholder="记录你的理解（支持 Markdown，Cmd/Ctrl + Enter 保存）"
+            placeholder={tx(
+              '记录你的理解（支持 Markdown，Cmd/Ctrl + Enter 保存）',
+              'Write your notes (Markdown supported, Cmd/Ctrl + Enter to save)'
+            )}
             value={noteBody}
             onChange={(e) => setNoteBody(e.target.value)}
             onKeyDown={(e) => {
@@ -411,7 +425,7 @@ export function ExplainPopover({
         </div>
         <div className="explain-popover-footer" style={{ justifyContent: 'flex-end' }}>
           <button type="button" className="btn" onClick={onClose} disabled={savingNote}>
-            取消
+            {tx('取消', 'Cancel')}
           </button>
           <button
             type="button"
@@ -419,7 +433,7 @@ export function ExplainPopover({
             disabled={savingNote || !noteBody.trim()}
             onClick={() => void handleSaveNote()}
           >
-            {savingNote ? '保存中...' : '保存笔记'}
+            {savingNote ? tx('保存中...', 'Saving...') : tx('保存笔记', 'Save note')}
           </button>
         </div>
       </div>
@@ -464,7 +478,7 @@ export function ExplainPopover({
           <button
             type="button"
             className="btn-ghost"
-            title="关闭 (Esc)"
+            title={tx('关闭 (Esc)', 'Close (Esc)')}
             onClick={() => {
               abortRef.current?.abort();
               onClose();
@@ -476,7 +490,7 @@ export function ExplainPopover({
       </div>
 
       <div className="explain-preset-row">
-        {PRESETS.map((p) => (
+        {presets.map((p) => (
           <button
             key={p.id}
             type="button"
@@ -492,7 +506,12 @@ export function ExplainPopover({
       <div ref={scrollRef} className="explain-popover-body">
         {turns.length === 0 && !loading && !error && (
           <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-            点击上方快捷按钮，或在下方输入问题，立即解释 <code>L{selection.startLine}-{selection.endLine}</code>。
+            {tx(
+              '点击上方快捷按钮，或在下方输入问题，立即解释 ',
+              'Click a quick action above or ask below to explain '
+            )}
+            <code>L{selection.startLine}-{selection.endLine}</code>
+            {tx('。', '.')}
           </div>
         )}
 
@@ -500,9 +519,9 @@ export function ExplainPopover({
           <div key={idx} className="explain-turn">
             <div className="explain-turn-q">
               <span>{turn.q}</span>
-              {turn.cached && <span className="badge badge-ok">缓存秒出</span>}
+              {turn.cached && <span className="badge badge-ok">{tx('缓存秒出', 'Cached')}</span>}
             </div>
-            <div className="markdown-body" style={{ color: '#d0d7de', fontSize: 12.5 }}>
+            <div className="markdown-body" style={{ color: 'var(--text)', fontSize: 12.5 }}>
               <Markdown>{turn.a}</Markdown>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
@@ -514,7 +533,7 @@ export function ExplainPopover({
                 onClick={() => void handlePin(turn, idx)}
               >
                 <BookmarkPlus size={12} />
-                {pinnedIdx[idx] ? '已固定到行内注释' : '固定为行内注释'}
+                {pinnedIdx[idx] ? tx('已固定到行内注释', 'Pinned') : tx('固定为行内注释', 'Pin as annotation')}
               </button>
             </div>
           </div>
@@ -530,7 +549,7 @@ export function ExplainPopover({
               </span>
             </div>
             {streamingText && (
-              <div className="markdown-body" style={{ color: '#d0d7de', fontSize: 12.5 }}>
+              <div className="markdown-body" style={{ color: 'var(--text)', fontSize: 12.5 }}>
                 <Markdown>{streamingText}</Markdown>
               </div>
             )}
@@ -549,7 +568,7 @@ export function ExplainPopover({
           ref={followUpInputRef}
           className="input"
           style={{ flex: 1, minWidth: 0, fontSize: 12 }}
-          placeholder="继续追问这段代码..."
+          placeholder={tx('继续追问这段代码...', 'Follow up about this snippet...')}
           value={followUp}
           onChange={(e) => setFollowUp(e.target.value)}
         />
@@ -561,7 +580,7 @@ export function ExplainPopover({
             onClick={() => abortRef.current?.abort()}
           >
             <Square size={12} />
-            停止
+            {tx('停止', 'Stop')}
           </button>
         ) : (
           <button

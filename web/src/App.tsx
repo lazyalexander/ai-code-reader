@@ -1,5 +1,6 @@
 import {
   Compass,
+  Cpu,
   ExternalLink,
   FolderGit2,
   FolderPlus,
@@ -26,6 +27,7 @@ import { CurriculumPanel, type AskQuestionPayload } from './components/Curriculu
 import { DiagramPanel } from './components/DiagramPanel';
 import { FileTree } from './components/FileTree';
 import { GlossLogo } from './components/GlossLogo';
+import { HarnessModal } from './components/HarnessModal';
 import { OutlinePanel } from './components/OutlinePanel';
 import { ProjectOverview } from './components/ProjectOverview';
 import { QaDrawer, type RightPaneTab } from './components/QaDrawer';
@@ -39,6 +41,7 @@ import {
   listenDesktopMenuEvents,
   openDesktopWindow,
   pickDesktopDirectory,
+  setDesktopMenuLocale,
 } from './desktop';
 import {
   buildWindowUrlSearch,
@@ -46,9 +49,11 @@ import {
   isEditableTarget,
   loadWindowSessionState,
   parseWindowUrlSearch,
+  resolveInitialProjectId,
   saveWindowSessionState,
   type WindowUrlState,
 } from './helpers';
+import { tr, useI18n } from './i18n';
 import {
   addCustomModel,
   loadCustomModels,
@@ -67,8 +72,11 @@ import type {
   FileGuideItem,
   GitHeadInfo,
   GuideMode,
+  HarnessConfig,
+  HarnessStatus,
   LspLocation,
   LspSymbolNode,
+  McpBridgeInfo,
   OverlayLayer,
   PlanStep,
   Project,
@@ -91,6 +99,14 @@ interface ToastNotice {
 const DEFAULT_REPO_HINT = '';
 
 export function App() {
+  const { locale, toggleLocale, tx } = useI18n();
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+
+  useEffect(() => {
+    void setDesktopMenuLocale(locale);
+  }, [locale]);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [repoPathInput, setRepoPathInput] = useState(DEFAULT_REPO_HINT);
@@ -183,6 +199,31 @@ export function App() {
   const [repoFilesLoading, setRepoFilesLoading] = useState(false);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [shortcutsVisible, setShortcutsVisible] = useState(false);
+  const [harnessModalVisible, setHarnessModalVisible] = useState(false);
+  const [defaultHarnessId, setDefaultHarnessId] = useState('agy');
+  const [harnesses, setHarnesses] = useState<HarnessStatus[]>([]);
+  const [mcpBridge, setMcpBridge] = useState<McpBridgeInfo | null>(null);
+
+  const refreshHarnesses = useCallback(async () => {
+    try {
+      const res = await api.getHarnesses();
+      setDefaultHarnessId(res.defaultHarnessId);
+      setHarnesses(res.harnesses);
+      setMcpBridge(res.mcpBridge);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const activeHarness = useMemo(() => {
+    const id = activeProject?.harnessId || defaultHarnessId;
+    return harnesses.find((h) => h.id === id) ?? harnesses.find((h) => h.id === defaultHarnessId) ?? null;
+  }, [activeProject?.harnessId, defaultHarnessId, harnesses]);
+
+  const activeHarnessLabel = useMemo(() => {
+    if (!activeHarness) return activeProject?.harnessId || defaultHarnessId || 'agy';
+    return activeHarness.id === 'agy' ? 'agy' : activeHarness.name;
+  }, [activeHarness, activeProject?.harnessId, defaultHarnessId]);
 
   const handleFastModelChange = useCallback((m: string) => {
     setFastModel(m);
@@ -542,19 +583,16 @@ export function App() {
     const urlState = parseWindowUrlSearch(window.location.search);
     const winSession = loadWindowSessionState(window.sessionStorage);
     void refreshWorkspaceRepos();
+    void refreshHarnesses();
     api
       .listProjects()
       .then(async (res) => {
         setProjects(res.projects);
-        const targetId =
-          (urlState.projectId && res.projects.some((p) => p.id === urlState.projectId)
-            ? urlState.projectId
-            : undefined) ??
-          (winSession.activeProjectId &&
-          res.projects.some((p) => p.id === winSession.activeProjectId)
-            ? winSession.activeProjectId
-            : undefined) ??
-          res.projects[0]?.id;
+        const targetId = resolveInitialProjectId(
+          res.projects.map((p) => p.id),
+          urlState,
+          winSession
+        );
 
         if (targetId) {
           await openProjectById(targetId, urlState);
@@ -636,7 +674,13 @@ export function App() {
           });
           setActiveRouteKey(`plan:${ev.plan.id}`);
           setLeftTab('guide');
-          notify(`已生成阅读序列：${ev.plan.title}`);
+          notify(
+            tr(
+              localeRef.current,
+              `已生成阅读序列：${ev.plan.title}`,
+              `Reading plan created: ${ev.plan.title}`
+            )
+          );
         } else if (ev.type === 'step_updated') {
           setPlans((prev) =>
             prev.map((p) =>
@@ -801,12 +845,14 @@ export function App() {
         await openDesktopWindow(qs);
         return;
       }
-      if (!opts.rootPath) return;
+      const trimmedRoot = opts.rootPath?.trim();
+      if (!trimmedRoot) return;
       const win = isTauriDesktop() ? null : window.open('about:blank', '_blank');
       try {
-        const bundle = await api.openProject(opts.rootPath);
+        const bundle = await api.openProject(trimmedRoot);
         const list = await api.listProjects();
         setProjects(list.projects);
+        setShowRepoPopover(false);
         void refreshWorkspaceRepos();
         const qs = buildWindowUrlSearch({ projectId: bundle.project.id });
         if (isTauriDesktop()) {
@@ -829,8 +875,12 @@ export function App() {
     let cleanup = () => {};
     void listenDesktopMenuEvents({
       onNewWindow: () => {
+        if (!activeProject) {
+          void openDesktopWindow('');
+          return;
+        }
         void handleOpenInNewWindow({
-          projectId: activeProject?.id,
+          projectId: activeProject.id,
           filePath: showOverview ? null : activeFile,
           line: focusTarget?.line,
           commit: showOverview ? null : viewCommit,
@@ -860,7 +910,13 @@ export function App() {
     setGeneratingPlan(true);
     setErrorBanner(null);
     setPlanStreamText('');
-    setPlanStatus('agy 正在探索仓库并生成阅读序列...');
+    setPlanStatus(
+      tr(
+        localeRef.current,
+        `${activeHarnessLabel} 正在探索仓库并生成阅读序列...`,
+        `${activeHarnessLabel} is exploring the repo to build a reading plan...`
+      )
+    );
     try {
       await api.askStream(
         activeProject.id,
@@ -868,11 +924,18 @@ export function App() {
           action: 'plan',
           prompt: topicPrompt,
           model,
+          locale: localeRef.current,
         },
         (ev) => {
           if (planAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setPlanStatus(`执行阶段：${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`);
+            setPlanStatus(
+              tr(
+                localeRef.current,
+                `执行阶段：${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`,
+                `Stage: ${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`
+              )
+            );
           } else if (ev.type === 'delta' && ev.text) {
             setPlanStreamText((prev) => prev + ev.text);
           } else if (ev.type === 'error' && ev.message) {
@@ -891,7 +954,13 @@ export function App() {
           plansRef.current.length > prevLen ||
           (plansRef.current[0]?.id ?? null) !== prevTopId;
         if (!saved) {
-          setErrorBanner('agy 未保存阅读序列，请重试或换用更强模型');
+          setErrorBanner(
+            tr(
+              localeRef.current,
+              `${activeHarnessLabel} 未保存阅读序列，请重试或换用更强模型/切换 Harness`,
+              `${activeHarnessLabel} did not save a reading plan; please retry or switch model/Harness`
+            )
+          );
         }
       }
     } catch (err) {
@@ -920,8 +989,13 @@ export function App() {
         activeProject.id,
         {
           action: 'annotate',
-          prompt: '请调用 codereader MCP 的 upsert_annotation 为当前选中代码生成简洁清晰的中文源码注释。',
+          prompt: tr(
+            localeRef.current,
+            '请调用 codereader MCP 的 upsert_annotation 为当前选中代码生成简洁清晰的中文源码注释。',
+            'Please call the codereader MCP upsert_annotation tool to create a concise, clear English inline source annotation for the selected code.'
+          ),
           model,
+          locale: localeRef.current,
           contextOverride: {
             activeFile: sel.filePath,
             startLine: sel.startLine,
@@ -955,7 +1029,13 @@ export function App() {
     askAbortRef.current = ac;
     setAsking(true);
     setStreamingText('');
-    setStreamingStatus('正在唤醒 agy...');
+    setStreamingStatus(
+      tr(
+        localeRef.current,
+        `正在唤醒 ${activeHarnessLabel}...`,
+        `Starting ${activeHarnessLabel}...`
+      )
+    );
     setErrorBanner(null);
 
     try {
@@ -965,6 +1045,7 @@ export function App() {
           action: 'qa',
           prompt: question,
           model,
+          locale: localeRef.current,
           contextOverride: selection
             ? {
                 activeFile: selection.filePath,
@@ -979,9 +1060,21 @@ export function App() {
         (ev) => {
           if (askAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setStreamingStatus(`agy 正在执行：${ev.stepType ?? 'step'}`);
+            setStreamingStatus(
+              tr(
+                localeRef.current,
+                `${activeHarnessLabel} 正在执行：${ev.stepType ?? 'step'}`,
+                `${activeHarnessLabel} running: ${ev.stepType ?? 'step'}`
+              )
+            );
           } else if (ev.type === 'delta' && ev.text) {
-            setStreamingStatus('agy 正在回复...');
+            setStreamingStatus(
+              tr(
+                localeRef.current,
+                `${activeHarnessLabel} 正在回复...`,
+                `${activeHarnessLabel} responding...`
+              )
+            );
             setStreamingText((prev) => prev + ev.text);
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
@@ -1060,7 +1153,7 @@ export function App() {
               : a
           )
         );
-        notify('注释已更新');
+        notify(tr(localeRef.current, '注释已更新', 'Annotation updated'));
       } catch (err) {
         setErrorBanner((err as Error).message);
         throw err;
@@ -1077,9 +1170,13 @@ export function App() {
         setAnnotations((prev) => prev.filter((a) => a.id !== id));
         if (target) {
           notify(
-            `已删除注释「${target.title}」`,
+            tr(
+              localeRef.current,
+              `已删除注释「${target.title}」`,
+              `Deleted annotation "${target.title}"`
+            ),
             {
-              label: '撤销',
+              label: tr(localeRef.current, '撤销', 'Undo'),
               onClick: () => {
                 void api
                   .createAnnotation(target.projectId, {
@@ -1092,7 +1189,15 @@ export function App() {
                     contentMd: target.contentMd,
                     sourceType: target.sourceType,
                   })
-                  .then(() => notify(`已恢复注释「${target.title}」`))
+                  .then(() =>
+                    notify(
+                      tr(
+                        localeRef.current,
+                        `已恢复注释「${target.title}」`,
+                        `Restored annotation "${target.title}"`
+                      )
+                    )
+                  )
                   .catch((err: Error) => setErrorBanner(err.message));
               },
             },
@@ -1145,7 +1250,8 @@ export function App() {
             setErrorBanner(ev.message);
           }
         },
-        ac.signal
+        ac.signal,
+        localeRef.current
       );
     } catch (err) {
       if ((err as Error).name !== 'AbortError' && enrichAbortRef.current === ac) {
@@ -1169,7 +1275,7 @@ export function App() {
     const ac = new AbortController();
     topicAbortRef.current = ac;
     setComputingTopicGuide(true);
-    setTopicGuideStatus('准备仓库地图...');
+    setTopicGuideStatus(tr(localeRef.current, '准备仓库地图...', 'Preparing repo map...'));
     setErrorBanner(null);
     try {
       await api.computeTopicGuideStream(
@@ -1179,14 +1285,23 @@ export function App() {
           mode: opts.mode,
           scopePrefix: opts.scopePrefix,
           model,
+          locale: localeRef.current,
         },
         (ev) => {
           if (topicAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setTopicGuideStatus(
               ev.stepType === 'ast_scan'
-                ? '正在扫描 Python AST 依赖图...'
-                : `agy 调研中 (${ev.stepType ?? 'step'})...`
+                ? tr(
+                    localeRef.current,
+                    '正在扫描 Python AST 依赖图...',
+                    'Scanning Python AST dependency graph...'
+                  )
+                : tr(
+                    localeRef.current,
+                    `${activeHarnessLabel} 调研中 (${ev.stepType ?? 'step'})...`,
+                    `${activeHarnessLabel} exploring (${ev.stepType ?? 'step'})...`
+                  )
             );
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
@@ -1224,7 +1339,13 @@ export function App() {
     async (loc: LspLocation, fromFile: string, fromLine: number) => {
       if (!activeProject) return;
       if (loc.isExternal) {
-        notify(`外部库位置: ${loc.filePath}:${loc.startLine}`);
+        notify(
+          tr(
+            localeRef.current,
+            `外部库位置: ${loc.filePath}:${loc.startLine}`,
+            `External location: ${loc.filePath}:${loc.startLine}`
+          )
+        );
         return;
       }
       setNavState((prev) => {
@@ -1284,9 +1405,10 @@ export function App() {
   const handleFindReferences = useCallback(
     async (filePath: string, line: number, column: number, symbolLabel: string) => {
       if (!activeProject) return;
+      const title = tr(localeRef.current, `引用: ${symbolLabel}`, `References: ${symbolLabel}`);
       setRefsState({
         open: true,
-        title: `引用: ${symbolLabel}`,
+        title,
         locations: [],
         loading: true,
       });
@@ -1294,7 +1416,7 @@ export function App() {
         const res = await api.lspReferences(activeProject.id, filePath, line, column);
         setRefsState({
           open: true,
-          title: `引用: ${symbolLabel}`,
+          title,
           locations: res.locations,
           loading: false,
         });
@@ -1309,7 +1431,7 @@ export function App() {
   const handleCreateDepGraph = async (opts: { guideId?: string; entryFile?: string }) => {
     if (!activeProject) return;
     setGeneratingDiagram(true);
-    setDiagramStatus('生成 AST 依赖图...');
+    setDiagramStatus(tr(localeRef.current, '生成 AST 依赖图...', 'Building AST dependency graph...'));
     setErrorBanner(null);
     try {
       const res = await api.createDepGraphDiagram(activeProject.id, opts);
@@ -1333,19 +1455,23 @@ export function App() {
     const ac = new AbortController();
     diagramAbortRef.current = ac;
     setGeneratingDiagram(true);
-    setDiagramStatus('准备源码地图...');
+    setDiagramStatus(tr(localeRef.current, '准备源码地图...', 'Preparing source map...'));
     setErrorBanner(null);
     try {
       await api.generateDiagramStream(
         activeProject.id,
-        { topic: opts.topic, kind: opts.kind, model },
+        { topic: opts.topic, kind: opts.kind, model, locale: localeRef.current },
         (ev) => {
           if (diagramAbortRef.current !== ac) return;
           if (ev.type === 'step') {
             setDiagramStatus(
               ev.stepType === 'ast_scan'
-                ? '扫描 AST 依赖图...'
-                : `agy 绘制中 (${ev.stepType ?? 'step'})...`
+                ? tr(localeRef.current, '扫描 AST 依赖图...', 'Scanning AST dependency graph...')
+                : tr(
+                    localeRef.current,
+                    `${activeHarnessLabel} 绘制中 (${ev.stepType ?? 'step'})...`,
+                    `${activeHarnessLabel} drawing (${ev.stepType ?? 'step'})...`
+                  )
             );
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
@@ -1399,7 +1525,11 @@ export function App() {
       const { exact, relocated, stale } = res.reanchorSummary;
       setErrorBanner(null);
       notify(
-        `已校准至 ${res.gitInfo.commit ?? 'HEAD'}：精确 ${exact} / 自动重定位 ${relocated} / 需核对 ${stale}`
+        tr(
+          localeRef.current,
+          `已校准至 ${res.gitInfo.commit ?? 'HEAD'}：精确 ${exact} / 自动重定位 ${relocated} / 需核对 ${stale}`,
+          `Calibrated to ${res.gitInfo.commit ?? 'HEAD'}: ${exact} exact / ${relocated} relocated / ${stale} stale`
+        )
       );
     } catch (err) {
       setErrorBanner((err as Error).message);
@@ -1431,8 +1561,14 @@ export function App() {
       if (!activeProject) return;
       const targetProjectId = activeProject.id;
       const line = payload.startLine ?? 1;
-      const symHint = payload.symbolName ? `（${payload.symbolName}）` : '';
-      const promptText = `关于路线「${payload.routeTitle}」中的 ${payload.filePath}${symHint}（${payload.reason}），我的疑问是：`;
+      const symHint = payload.symbolName
+        ? tr(localeRef.current, `（${payload.symbolName}）`, ` (${payload.symbolName})`)
+        : '';
+      const promptText = tr(
+        localeRef.current,
+        `关于路线「${payload.routeTitle}」中的 ${payload.filePath}${symHint}（${payload.reason}），我的疑问是：`,
+        `Regarding ${payload.filePath}${symHint} (${payload.reason}) in route "${payload.routeTitle}", my question is: `
+      );
       draftSeqRef.current += 1;
       setDraftPrompt({ text: promptText, seq: draftSeqRef.current });
       setRightOpen(true);
@@ -1469,7 +1605,13 @@ export function App() {
         ...planIds.map((id) => api.updateStepStatus(id, 'done')),
         ...guideIds.map((id) => api.updateGuideItemStatus(id, 'done')),
       ]);
-      notify(`已将当前文件 ${planIds.length + guideIds.length} 个疑问步骤标为已读`);
+      notify(
+        tr(
+          localeRef.current,
+          `已将当前文件 ${planIds.length + guideIds.length} 个疑问步骤标为已读`,
+          `Marked ${planIds.length + guideIds.length} question item(s) in current file as done`
+        )
+      );
     } catch (err) {
       setErrorBanner((err as Error).message);
     }
@@ -1545,7 +1687,13 @@ export function App() {
         stripped;
       setViewCommit(commit);
       void loadFile(activeProject.id, resolved, ln ?? 1, 1, true, 'file_tree', commit);
-      notify(`已打开 @${commit.slice(0, 7)} 时的只读代码（当前版本此处已改动）`);
+      notify(
+        tr(
+          localeRef.current,
+          `已打开 @${commit.slice(0, 7)} 时的只读代码（当前版本此处已改动）`,
+          `Opened read-only snapshot at @${commit.slice(0, 7)} (current workspace differs here)`
+        )
+      );
     },
     [activeProject, repoFiles, loadFile, notify]
   );
@@ -1563,14 +1711,24 @@ export function App() {
           anchors: mergedAnchors,
         });
         if (res.locations.length === 0) {
-          notify(`未找到「${symbol}」的源码定义`);
+          notify(
+            tr(
+              localeRef.current,
+              `未找到「${symbol}」的源码定义`,
+              `Source definition not found for "${symbol}"`
+            )
+          );
           return;
         }
         const first = res.locations[0];
         if (res.locations.length > 1) {
           setRefsState({
             open: true,
-            title: `符号定义: ${res.query}`,
+            title: tr(
+              localeRef.current,
+              `符号定义: ${res.query}`,
+              `Definitions: ${res.query}`
+            ),
             locations: res.locations,
             loading: false,
           });
@@ -1611,7 +1769,13 @@ export function App() {
       a.download = `${res.overlay.name.replace(/[^\w\u4e00-\u9fa5@.-]+/g, '_')}.overlay.json`;
       a.click();
       URL.revokeObjectURL(url);
-      notify(`已导出伴读包（同时备份至 ${res.sidecarPath}）`);
+      notify(
+        tr(
+          localeRef.current,
+          `已导出伴读包（同时备份至 ${res.sidecarPath}）`,
+          `Overlay exported (backup saved at ${res.sidecarPath})`
+        )
+      );
     } catch (err) {
       setErrorBanner((err as Error).message);
     }
@@ -1628,9 +1792,21 @@ export function App() {
         await loadFile(activeProject.id, activeFile, undefined, undefined, false);
       }
       if (res.commitAvailableLocally === false && res.layer.baseCommit) {
-        notify(`已叠加「${res.layer.name}」，提示：本地仓库暂无 @${res.layer.baseCommit}，请先 git fetch`);
+        notify(
+          tr(
+            localeRef.current,
+            `已叠加「${res.layer.name}」，提示：本地仓库暂无 @${res.layer.baseCommit}，请先 git fetch`,
+            `Overlay "${res.layer.name}" added; @${res.layer.baseCommit} is not in local repo — run git fetch`
+          )
+        );
       } else {
-        notify(`已叠加只读伴读层「${res.layer.name}」(${res.layer.annotationCount} 条)`);
+        notify(
+          tr(
+            localeRef.current,
+            `已叠加只读伴读层「${res.layer.name}」(${res.layer.annotationCount} 条)`,
+            `Overlay "${res.layer.name}" added (${res.layer.annotationCount} notes)`
+          )
+        );
       }
     } catch (err) {
       setErrorBanner((err as Error).message);
@@ -1660,7 +1836,7 @@ export function App() {
       if (activeFile) {
         await loadFile(activeProject.id, activeFile, undefined, undefined, false);
       }
-      notify('已移除只读伴读层');
+      notify(tr(localeRef.current, '已移除只读伴读层', 'Overlay layer removed'));
     } catch (err) {
       setErrorBanner((err as Error).message);
     }
@@ -1672,7 +1848,11 @@ export function App() {
     if (activeFile) {
       await loadFile(activeProject.id, activeFile, undefined, undefined, false, 'file_tree', commit);
     }
-    notify(commit ? `已切换至只读历史版本 @${commit}` : '已切回当前工作区代码');
+    notify(
+      commit
+        ? tr(localeRef.current, `已切换至只读历史版本 @${commit}`, `Switched to read-only commit @${commit}`)
+        : tr(localeRef.current, '已切回当前工作区代码', 'Switched back to workspace')
+    );
   };
 
   const handleCloseTab = (fp: string) => {
@@ -1840,7 +2020,10 @@ export function App() {
                 <button
                   type="button"
                   className="btn-ghost"
-                  title="在新浏览器窗口/标签页中独立打开当前项目与文件"
+                  title={tx(
+                    '在新浏览器窗口/标签页中独立打开当前项目与文件',
+                    'Open current project & file in a new window'
+                  )}
                   onClick={() =>
                     void handleOpenInNewWindow({
                       projectId: activeProject.id,
@@ -1864,10 +2047,10 @@ export function App() {
               setShowRepoPopover(next);
               if (next) void refreshWorkspaceRepos();
             }}
-            title="打开或切换工作区代码仓库"
+            title={tx('打开或切换工作区代码仓库', 'Open or switch repository')}
           >
             <FolderPlus size={14} />
-            打开仓库
+            {tx('打开仓库', 'Open Repo')}
           </button>
 
           {activeProject && (
@@ -1876,11 +2059,11 @@ export function App() {
               className="btn"
               style={{ color: 'var(--text-muted)', minWidth: 168, justifyContent: 'space-between', fontSize: 12 }}
               onClick={() => setQuickOpenVisible(true)}
-              title="快速搜索打开文件 (⌘P)"
+              title={tx('快速搜索打开文件 (⌘P)', 'Quick open file (⌘P)')}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <SearchIcon size={13} />
-                搜索文件...
+                {tx('搜索文件...', 'Search files...')}
               </span>
               <kbd className="kbd-key" style={{ fontSize: 10 }}>⌘P</kbd>
             </button>
@@ -1902,15 +2085,25 @@ export function App() {
               onClick={() => void handlePinCommit()}
               title={
                 commitChanged
-                  ? `项目基线 commit (${activeProject?.pinnedCommit}) 与当前 HEAD (${gitInfo.commit}) 不一致，点击同步并重定位所有注释`
-                  : `当前基线 ${gitInfo.branch ?? ''}@${gitInfo.commit}，点击可批量校准所有注释行号`
+                  ? tx(
+                      `项目基线 commit (${activeProject?.pinnedCommit}) 与当前 HEAD (${gitInfo.commit}) 不一致，点击同步并重定位所有注释`,
+                      `Pinned baseline (${activeProject?.pinnedCommit}) differs from HEAD (${gitInfo.commit}); click to sync and re-anchor annotations`
+                    )
+                  : tx(
+                      `当前基线 ${gitInfo.branch ?? ''}@${gitInfo.commit}，点击可批量校准所有注释行号`,
+                      `Current baseline ${gitInfo.branch ?? ''}@${gitInfo.commit}; click to calibrate all annotation lines`
+                    )
               }
             >
               <GitCommitHorizontal size={13} />
               {gitInfo.branch ? `${gitInfo.branch}@` : ''}
               {gitInfo.commit}
-              {gitInfo.dirty ? ' · 有本地修改' : gitInfo.headPublished === false ? ' · 未推送' : ''}
-              {commitChanged ? ' · 校准注释' : ''}
+              {gitInfo.dirty
+                ? tx(' · 有本地修改', ' · dirty')
+                : gitInfo.headPublished === false
+                ? tx(' · 未推送', ' · unpushed')
+                : ''}
+              {commitChanged ? tx(' · 校准注释', ' · Sync Notes') : ''}
             </button>
           )}
 
@@ -1927,7 +2120,7 @@ export function App() {
                     : undefined,
                 color:
                   viewCommit === gitInfo.upstreamCommit
-                    ? '#ddd6fe'
+                    ? 'var(--accent-indigo)'
                     : 'var(--text-secondary)',
                 background:
                   viewCommit === gitInfo.upstreamCommit
@@ -1941,14 +2134,20 @@ export function App() {
               }
               title={
                 viewCommit === gitInfo.upstreamCommit
-                  ? `已锁定远端基线 ${gitInfo.upstreamRef}@${gitInfo.upstreamCommit}（忽略本地工作区修改），点击切回工作区`
-                  : `锁定远端基线 ${gitInfo.upstreamRef ?? 'origin'}@${gitInfo.upstreamCommit} 只读查看，完全屏蔽本地工作区修改`
+                  ? tx(
+                      `已锁定远端基线 ${gitInfo.upstreamRef}@${gitInfo.upstreamCommit}（忽略本地工作区修改），点击切回工作区`,
+                      `Locked to upstream ${gitInfo.upstreamRef}@${gitInfo.upstreamCommit} (ignoring local edits); click to return to workspace`
+                    )
+                  : tx(
+                      `锁定远端基线 ${gitInfo.upstreamRef ?? 'origin'}@${gitInfo.upstreamCommit} 只读查看，完全屏蔽本地工作区修改`,
+                      `Lock read-only view to upstream ${gitInfo.upstreamRef ?? 'origin'}@${gitInfo.upstreamCommit} (masks local edits)`
+                    )
               }
             >
               {viewCommit === gitInfo.upstreamCommit ? <Lock size={12} /> : <LockOpen size={12} />}
               {viewCommit === gitInfo.upstreamCommit
-                ? `已锁定远端 @${gitInfo.upstreamCommit}`
-                : `锁定远端 (${gitInfo.upstreamRef ?? 'origin'})`}
+                ? tx(`已锁定远端 @${gitInfo.upstreamCommit}`, `Locked @${gitInfo.upstreamCommit}`)
+                : tx(`锁定远端 (${gitInfo.upstreamRef ?? 'origin'})`, `Lock (${gitInfo.upstreamRef ?? 'origin'})`)}
             </button>
           )}
 
@@ -1956,9 +2155,44 @@ export function App() {
 
           <button
             type="button"
+            className={`btn ${activeProject?.harnessId ? 'btn-icon-active' : ''}`}
+            style={{ fontSize: 11.5, padding: '4px 8px' }}
+            onClick={() => {
+              void refreshHarnesses();
+              setHarnessModalVisible(true);
+            }}
+            title={
+              activeProject?.harnessId
+                ? tx(
+                    `当前项目指定由 ${activeHarnessLabel} 接手（点击切换或添加自定义 CLI）`,
+                    `Assigned to ${activeHarnessLabel} for this project (click to switch or add custom CLI)`
+                  )
+                : tx(
+                    `当前跟随全局默认 Harness: ${activeHarnessLabel}（点击切换或为项目指定）`,
+                    `Using global default Harness: ${activeHarnessLabel} (click to switch or assign)`
+                  )
+            }
+          >
+            <Cpu size={13} />
+            {activeHarnessLabel}
+            {activeHarness && !activeHarness.installed && (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: 'var(--amber)',
+                  display: 'inline-block',
+                }}
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`btn-ghost ${leftOpen ? 'btn-icon-active' : ''}`}
             onClick={() => setLeftOpen((v) => !v)}
-            title="显示/隐藏左侧面板 (⌘B)"
+            title={tx('显示/隐藏左侧面板 (⌘B)', 'Toggle left sidebar (⌘B)')}
           >
             <PanelLeft size={15} />
           </button>
@@ -1966,7 +2200,7 @@ export function App() {
             type="button"
             className={`btn-ghost ${rightOpen ? 'btn-icon-active' : ''}`}
             onClick={() => setRightOpen((v) => !v)}
-            title="显示/隐藏右侧面板 (⌘J)"
+            title={tx('显示/隐藏右侧面板 (⌘J)', 'Toggle right sidebar (⌘J)')}
           >
             <PanelRight size={15} />
           </button>
@@ -1974,9 +2208,18 @@ export function App() {
             type="button"
             className="btn-ghost"
             onClick={() => setShortcutsVisible(true)}
-            title="快捷键速查 (? / ⌘/)"
+            title={tx('快捷键速查 (? / ⌘/)', 'Keyboard shortcuts (? / ⌘/)')}
           >
             <Keyboard size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={toggleLocale}
+            title={tx('Switch UI & AI language to English', '将界面与 AI 输出切换为中文')}
+            style={{ fontSize: 11.5, fontWeight: 600, padding: '4px 7px' }}
+          >
+            {locale === 'zh' ? 'EN' : '中'}
           </button>
           <button
             type="button"
@@ -1984,8 +2227,8 @@ export function App() {
             onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
             title={
               theme === 'dark'
-                ? '切换到白天模式 · Parchment Light'
-                : '切换到夜间模式 · Tokyo Slate'
+                ? tx('切换到白天模式 · Parchment Light', 'Switch to Parchment Light theme')
+                : tx('切换到夜间模式 · Tokyo Slate', 'Switch to Tokyo Slate dark theme')
             }
           >
             {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
@@ -1993,14 +2236,14 @@ export function App() {
 
           <span className={`badge ${liveConnected ? 'badge-ok' : ''}`}>
             {liveConnected ? <span className="live-dot" /> : <WifiOff size={12} />}
-            {liveConnected ? 'MCP 实时联动' : '未连接'}
+            {liveConnected ? tx('MCP 实时联动', 'MCP Live') : tx('未连接', 'Offline')}
           </span>
         </div>
 
         {showRepoPopover && (
           <div className="repo-popover" onMouseDown={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-              <span style={{ fontWeight: 600, fontSize: 12.5 }}>打开或切换仓库</span>
+              <span style={{ fontWeight: 600, fontSize: 12.5 }}>{tx('打开或切换仓库', 'Open or Switch Repository')}</span>
               <button type="button" className="btn-ghost" onClick={() => setShowRepoPopover(false)}>
                 <X size={14} />
               </button>
@@ -2012,27 +2255,42 @@ export function App() {
                 style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 12 }}
                 value={repoPathInput}
                 onChange={(e) => setRepoPathInput(e.target.value)}
-                placeholder="输入本地仓库路径，或 GitHub 地址 (如 owner/repo)"
+                placeholder={tx(
+                  '输入本地仓库路径，或 GitHub 地址 (如 owner/repo)',
+                  'Enter local repo path or GitHub slug (e.g. owner/repo)'
+                )}
               />
               {isTauriDesktop() && (
                 <button
                   type="button"
                   className="btn"
-                  title="通过系统目录选择器打开仓库"
+                  title={tx('选择本地代码仓库目录', 'Browse local directory')}
                   onClick={() =>
-                    void pickDesktopDirectory('选择本地代码仓库').then((dir) => {
-                      if (dir) {
-                        setRepoPathInput(dir);
-                        void openRepoByPath(dir);
-                      }
+                    void pickDesktopDirectory(tx('选择本地代码仓库', 'Select Local Repository')).then((dir) => {
+                      if (dir) setRepoPathInput(dir);
                     })
                   }
                 >
-                  浏览...
+                  {tx('浏览...', 'Browse...')}
                 </button>
               )}
-              <button className="btn btn-primary" type="submit">
-                打开
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={!repoPathInput.trim()}
+                title={tx('在当前窗口打开此仓库', 'Open repository in current window')}
+              >
+                {tx('当前窗口', 'Current Window')}
+              </button>
+              <button
+                className="btn"
+                type="button"
+                disabled={!repoPathInput.trim()}
+                title={tx('在新窗口打开此仓库', 'Open repository in a new window')}
+                onClick={() => void handleOpenInNewWindow({ rootPath: repoPathInput })}
+              >
+                <ExternalLink size={12} />
+                {tx('新窗口', 'New Window')}
               </button>
             </form>
 
@@ -2040,7 +2298,7 @@ export function App() {
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9, marginBottom: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  工作区根目录仓库 ({workspaceRepos.length})
+                  {tx(`工作区根目录仓库 (${workspaceRepos.length})`, `Workspace Repositories (${workspaceRepos.length})`)}
                 </span>
                 <button
                   type="button"
@@ -2050,12 +2308,14 @@ export function App() {
                   onClick={() => void refreshWorkspaceRepos()}
                 >
                   <RefreshCw size={11} />
-                  {scanningRepos ? '扫描中...' : '刷新'}
+                  {scanningRepos ? tx('扫描中...', 'Scanning...') : tx('刷新', 'Refresh')}
                 </button>
               </div>
               {workspaceRepos.length === 0 ? (
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  暂未扫描到 Git 仓库，可在下方添加项目根目录（如 <code>/Users/zhuzhuri/Projects</code>）。
+                  {tx('暂未扫描到 Git 仓库，可在下方添加项目根目录（如 ', 'No Git repositories found yet. Add a workspace root below (e.g. ')}
+                  <code>~/Projects</code>
+                  {tx('）。', ').')}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 200, overflowY: 'auto' }}>
@@ -2068,22 +2328,10 @@ export function App() {
                         style={{
                           padding: '5px 8px',
                           borderColor: isCurrent ? 'rgba(96, 165, 250, 0.5)' : undefined,
+                          gap: 8,
                         }}
                       >
-                        <button
-                          type="button"
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            background: 'transparent',
-                            border: 'none',
-                            padding: 0,
-                            color: 'inherit',
-                            textAlign: 'left',
-                            cursor: 'pointer',
-                          }}
-                          onClick={() => void openRepoByPath(repo.rootPath)}
-                        >
+                        <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                             <span style={{ fontSize: 12, fontWeight: 600, color: isCurrent ? 'var(--accent)' : 'var(--text)' }}>
                               {repo.name}
@@ -2095,7 +2343,7 @@ export function App() {
                             )}
                             {repo.openedProjectId && (
                               <span className="badge badge-ok" style={{ fontSize: 10 }}>
-                                已打开
+                                {tx('已打开', 'Opened')}
                               </span>
                             )}
                           </div>
@@ -2111,20 +2359,33 @@ export function App() {
                           >
                             {repo.rootPath}
                           </div>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          title={`在新窗口打开 ${repo.name}`}
-                          onClick={() =>
-                            void handleOpenInNewWindow({
-                              projectId: repo.openedProjectId,
-                              rootPath: repo.rootPath,
-                            })
-                          }
-                        >
-                          <ExternalLink size={12} />
-                        </button>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 11, padding: '2px 7px' }}
+                            title={tx(`在当前窗口打开 ${repo.name}`, `Open ${repo.name} in current window`)}
+                            onClick={() => void openRepoByPath(repo.rootPath)}
+                          >
+                            {tx('当前窗口', 'Current')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 11, padding: '2px 7px' }}
+                            title={tx(`在新窗口打开 ${repo.name}`, `Open ${repo.name} in new window`)}
+                            onClick={() =>
+                              void handleOpenInNewWindow({
+                                projectId: repo.openedProjectId,
+                                rootPath: repo.rootPath,
+                              })
+                            }
+                          >
+                            <ExternalLink size={11} />
+                            {tx('新窗口', 'New Window')}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -2135,7 +2396,7 @@ export function App() {
             {/* Workspace Root Configuration */}
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9 }}>
               <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                项目根地址配置
+                {tx('项目根地址配置', 'Workspace Roots')}
               </div>
               {workspaceRoots.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
@@ -2159,7 +2420,7 @@ export function App() {
                       <button
                         type="button"
                         className="btn-ghost"
-                        title="移除此根目录"
+                        title={tx('移除此根目录', 'Remove workspace root')}
                         onClick={() => void handleRemoveWorkspaceRoot(root)}
                       >
                         <Trash2 size={11} />
@@ -2174,7 +2435,7 @@ export function App() {
                   style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
                   value={newRootInput}
                   onChange={(e) => setNewRootInput(e.target.value)}
-                  placeholder="添加根目录路径，如 /Users/zhuzhuri/Projects"
+                  placeholder={tx('添加根目录路径，如 ~/Projects', 'Add workspace root path, e.g. ~/Projects')}
                 />
                 {isTauriDesktop() && (
                   <button
@@ -2182,7 +2443,7 @@ export function App() {
                     className="btn"
                     style={{ fontSize: 11.5, padding: '4px 8px' }}
                     onClick={() =>
-                      void pickDesktopDirectory('选择工作区项目根目录').then(async (dir) => {
+                      void pickDesktopDirectory(tx('选择工作区项目根目录', 'Select Workspace Root')).then(async (dir) => {
                         if (dir) {
                           const res = await api.updateSettings({
                             workspaceRoots: [...workspaceRoots, dir],
@@ -2193,12 +2454,12 @@ export function App() {
                       })
                     }
                   >
-                    浏览...
+                    {tx('浏览...', 'Browse...')}
                   </button>
                 )}
                 <button className="btn" type="submit" style={{ fontSize: 11.5, padding: '4px 9px' }}>
                   <Plus size={12} />
-                  添加
+                  {tx('添加', 'Add')}
                 </button>
               </form>
             </div>
@@ -2219,7 +2480,7 @@ export function App() {
                     onClick={() => setLeftTab('tree')}
                   >
                     <FolderGit2 size={13} />
-                    文件
+                    {tx('文件', 'Files')}
                   </button>
                   <button
                     type="button"
@@ -2227,7 +2488,7 @@ export function App() {
                     onClick={() => setLeftTab('outline')}
                   >
                     <ListTree size={13} />
-                    大纲
+                    {tx('大纲', 'Outline')}
                   </button>
                   <button
                     type="button"
@@ -2235,7 +2496,8 @@ export function App() {
                     onClick={() => setLeftTab('guide')}
                   >
                     <Compass size={13} />
-                    路线{plans.length + fileGuides.length > 0 ? ` (${plans.length + fileGuides.length})` : ''}
+                    {tx('路线', 'Routes')}
+                    {plans.length + fileGuides.length > 0 ? ` (${plans.length + fileGuides.length})` : ''}
                   </button>
                   <button
                     type="button"
@@ -2243,7 +2505,7 @@ export function App() {
                     onClick={() => setLeftTab('search')}
                   >
                     <SearchIcon size={13} />
-                    搜索
+                    {tx('搜索', 'Search')}
                   </button>
                 </div>
 
@@ -2278,6 +2540,7 @@ export function App() {
                       onActiveRouteKeyChange={setActiveRouteKey}
                       activeStepId={activeStepId}
                       suggestedEntries={suggestedEntries}
+                      harnessName={activeHarnessLabel}
                       generatingPlan={generatingPlan}
                       planStatus={planStatus}
                       planStreamText={planStreamText}
@@ -2312,7 +2575,7 @@ export function App() {
               <div
                 className={`resize-handle ${draggingSide === 'left' ? 'dragging' : ''}`}
                 onMouseDown={() => setDraggingSide('left')}
-                title="拖拽调整左侧栏宽度"
+                title={tx('拖拽调整左侧栏宽度', 'Drag to resize left sidebar')}
               />
             </>
           )}
@@ -2323,6 +2586,8 @@ export function App() {
               <CodeViewer
                 projectId={activeProject.id}
                 theme={theme}
+                harnessName={activeHarnessLabel}
+                outlineSymbols={outlineSymbols}
                 filePath={activeFile}
                 openFiles={openFiles}
                 content={fileContent}
@@ -2411,7 +2676,9 @@ export function App() {
                     sourceType: payload.sourceType ?? 'from_qa',
                   });
                   notify(
-                    payload.sourceType === 'user_note' ? '已保存行内笔记' : '已固定为行内注释'
+                    payload.sourceType === 'user_note'
+                      ? tr(localeRef.current, '已保存行内笔记', 'Inline note saved')
+                      : tr(localeRef.current, '已固定为行内注释', 'Pinned as inline annotation')
                   );
                 }}
               />
@@ -2439,7 +2706,7 @@ export function App() {
               <div
                 className={`resize-handle ${draggingSide === 'right' ? 'dragging' : ''}`}
                 onMouseDown={() => setDraggingSide('right')}
-                title="拖拽调整右侧栏宽度"
+                title={tx('拖拽调整右侧栏宽度', 'Drag to resize right sidebar')}
               />
               <section className="pane pane-right" style={{ width: rightWidth }}>
                 <QaDrawer
@@ -2453,6 +2720,7 @@ export function App() {
                       fileGuides={fileGuides}
                       activeFile={activeFile}
                       theme={theme}
+                      harnessName={activeHarnessLabel}
                       generating={generatingDiagram}
                       genStatus={diagramStatus}
                       onCreateDepGraph={(o) => void handleCreateDepGraph(o)}
@@ -2465,6 +2733,11 @@ export function App() {
                   activeFile={activeFile}
                   projectRootPath={activeProject.rootPath}
                   selection={selection}
+                  harnessName={activeHarnessLabel}
+                  onOpenHarnessModal={() => {
+                    void refreshHarnesses();
+                    setHarnessModalVisible(true);
+                  }}
                   model={model}
                   onModelChange={handleDeepModelChange}
                   customModels={customModels}
@@ -2505,27 +2778,162 @@ export function App() {
           )}
         </main>
       ) : (
-        <div className="empty-state" style={{ flex: 1 }}>
+        <div className="empty-state" style={{ flex: 1, overflowY: 'auto', padding: '32px 20px' }}>
           <GlossLogo size={52} />
           <div style={{ fontSize: 17, fontWeight: 650, color: 'var(--text)' }}>
-            欢迎使用 Gloss
+            {tx('欢迎使用 Gloss', 'Welcome to Gloss')}
           </div>
-          <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
-            输入本地代码仓库路径，开始只读源码伴读、Pyright 定义跳转、行内虚拟注释与 Mermaid 可视化。
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 460 }}>
+            {tx(
+              '输入本地代码仓库路径或 GitHub 地址，选择在当前窗口或新窗口打开，开始只读源码伴读与可视化探索。',
+              'Enter a local repository path or GitHub slug and open it in the current or a new window for read-only source reading.'
+            )}
           </div>
-          <form onSubmit={handleOpenRepo} style={{ display: 'flex', gap: 8, width: 'min(480px, 100%)', marginTop: 4 }}>
+          <form
+            onSubmit={handleOpenRepo}
+            style={{ display: 'flex', flexWrap: 'wrap', gap: 8, width: 'min(620px, 100%)', marginTop: 4 }}
+          >
             <input
               className="input"
-              style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12.5, padding: '8px 12px' }}
+              style={{ flex: 1, minWidth: 220, fontFamily: 'var(--font-mono)', fontSize: 12.5, padding: '8px 12px' }}
               value={repoPathInput}
               onChange={(e) => setRepoPathInput(e.target.value)}
-              placeholder="输入本地仓库路径，或 GitHub 地址 (如 vllm-project/vllm)"
+              placeholder={tx(
+                '输入本地仓库路径，或 GitHub 地址 (如 owner/repo)',
+                'Enter local repo path or GitHub slug (e.g. owner/repo)'
+              )}
             />
-            <button className="btn btn-primary" type="submit" style={{ padding: '8px 14px' }}>
+            {isTauriDesktop() && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '8px 12px' }}
+                onClick={() =>
+                  void pickDesktopDirectory(tx('选择本地代码仓库', 'Select Local Repository')).then((dir) => {
+                    if (dir) setRepoPathInput(dir);
+                  })
+                }
+              >
+                {tx('浏览...', 'Browse...')}
+              </button>
+            )}
+            <button
+              className="btn btn-primary"
+              type="submit"
+              disabled={!repoPathInput.trim()}
+              style={{ padding: '8px 13px' }}
+            >
               <FolderGit2 size={14} />
-              打开项目
+              {tx('当前窗口打开', 'Open Here')}
+            </button>
+            <button
+              className="btn"
+              type="button"
+              disabled={!repoPathInput.trim()}
+              style={{ padding: '8px 13px' }}
+              onClick={() => void handleOpenInNewWindow({ rootPath: repoPathInput })}
+            >
+              <ExternalLink size={14} />
+              {tx('新窗口打开', 'New Window')}
             </button>
           </form>
+
+          {(workspaceRepos.length > 0 || projects.length > 0) && (
+            <div
+              style={{
+                width: 'min(620px, 100%)',
+                marginTop: 14,
+                textAlign: 'left',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                padding: '10px 12px',
+                background: 'var(--bg-panel)',
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                {tx('最近项目与工作区仓库', 'Recent Projects & Workspace Repositories')}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 240, overflowY: 'auto' }}>
+                {Array.from(
+                  new Map(
+                    [
+                      ...projects.map((p) => ({
+                        key: p.rootPath,
+                        name: p.name,
+                        rootPath: p.rootPath,
+                        projectId: p.id as string | null,
+                        branch: undefined as string | undefined,
+                        commit: p.pinnedCommit ?? undefined,
+                      })),
+                      ...workspaceRepos.map((r) => ({
+                        key: r.rootPath,
+                        name: r.name,
+                        rootPath: r.rootPath,
+                        projectId: r.openedProjectId,
+                        branch: r.branch ?? undefined,
+                        commit: r.commit ?? undefined,
+                      })),
+                    ].map((item) => [item.key, item])
+                  ).values()
+                ).map((item) => (
+                  <div key={item.key} className="overview-item-row" style={{ padding: '6px 9px', gap: 8 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text)' }}>{item.name}</span>
+                        {item.branch && (
+                          <span className="badge" style={{ fontSize: 10 }}>
+                            {item.branch}@{item.commit ?? ''}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 10.5,
+                          color: 'var(--text-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {item.rootPath}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ fontSize: 11.5, padding: '3px 8px' }}
+                        onClick={() =>
+                          item.projectId
+                            ? void openProjectById(item.projectId).catch((err: Error) =>
+                                setErrorBanner(err.message)
+                              )
+                            : void openRepoByPath(item.rootPath)
+                        }
+                      >
+                        {tx('当前窗口', 'Current')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ fontSize: 11.5, padding: '3px 8px' }}
+                        onClick={() =>
+                          void handleOpenInNewWindow({
+                            projectId: item.projectId,
+                            rootPath: item.rootPath,
+                          })
+                        }
+                      >
+                        <ExternalLink size={11} />
+                        {tx('新窗口', 'New Window')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2542,6 +2950,54 @@ export function App() {
         onClose={() => setQuickOpenVisible(false)}
       />
       <ShortcutsModal open={shortcutsVisible} onClose={() => setShortcutsVisible(false)} />
+      <HarnessModal
+        open={harnessModalVisible}
+        onClose={() => setHarnessModalVisible(false)}
+        activeProject={activeProject}
+        defaultHarnessId={defaultHarnessId}
+        harnesses={harnesses}
+        mcpBridge={mcpBridge}
+        onRefresh={refreshHarnesses}
+        onSetProjectHarness={async (harnessId) => {
+          if (!activeProject) return;
+          const res = await api.updateProjectSettings(activeProject.id, { harnessId });
+          setActiveProject(res.project);
+          setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+          await refreshHarnesses();
+          const chosen = harnesses.find((h) => h.id === (harnessId || defaultHarnessId));
+          notify(
+            harnessId
+              ? tr(
+                  localeRef.current,
+                  `已指定 ${chosen?.name ?? harnessId} 接手项目「${activeProject.name}」`,
+                  `Assigned ${chosen?.name ?? harnessId} to project "${activeProject.name}"`
+                )
+              : tr(
+                  localeRef.current,
+                  `已恢复跟随全局默认 (${chosen?.name ?? defaultHarnessId})`,
+                  `Restored global default (${chosen?.name ?? defaultHarnessId})`
+                )
+          );
+        }}
+        onSetDefaultHarness={async (harnessId) => {
+          await api.updateSettings({ defaultHarnessId: harnessId });
+          await refreshHarnesses();
+          const chosen = harnesses.find((h) => h.id === harnessId);
+          notify(
+            tr(
+              localeRef.current,
+              `已将全局默认 Harness 设为 ${chosen?.name ?? harnessId}`,
+              `Global default Harness set to ${chosen?.name ?? harnessId}`
+            )
+          );
+        }}
+        onSaveCustomHarnesses={async (customHarnesses: HarnessConfig[]) => {
+          await api.updateSettings({ customHarnesses });
+          await refreshHarnesses();
+          notify(tr(localeRef.current, '已更新自定义 Harness 列表', 'Custom Harness list updated'));
+        }}
+        onNotify={(msg) => notify(msg)}
+      />
 
       {(noticeBanner || errorBanner) && (
         <div className="toast-stack">

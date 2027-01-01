@@ -1,4 +1,5 @@
 import { Loader2, X } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { LspLocation } from '../types';
 
 interface ReferencesTrayProps {
@@ -16,13 +17,14 @@ export function ReferencesTray({
   onSelectLocation,
   onClose,
 }: ReferencesTrayProps) {
+  const { tx } = useI18n();
   return (
     <div className="refs-tray">
       <div className="refs-tray-header">
         <span style={{ fontWeight: 600, fontSize: 12 }}>
           {title} {!loading && `(${locations.length})`}
         </span>
-        <button type="button" className="btn-ghost" onClick={onClose} title="关闭引用列表">
+        <button type="button" className="btn-ghost" onClick={onClose} title={tx('关闭引用列表', 'Close references')}>
           <X size={14} />
         </button>
       </div>
@@ -30,11 +32,11 @@ export function ReferencesTray({
         {loading ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)', fontSize: 12, padding: 6 }}>
             <Loader2 size={13} className="spin" />
-            Pyright 正在全仓查找引用...
+            {tx('Pyright 正在全仓查找引用...', 'Searching references with Pyright...')}
           </div>
         ) : locations.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 6 }}>
-            未找到引用位置。
+            {tx('未找到引用位置。', 'No references found.')}
           </div>
         ) : (
           locations.map((loc, idx) => (
@@ -42,7 +44,7 @@ export function ReferencesTray({
               key={`${loc.filePath}:${loc.startLine}:${loc.startColumn}:${idx}`}
               className="tree-row"
               onClick={() => onSelectLocation(loc)}
-              title={loc.isExternal ? `外部文件: ${loc.filePath}` : undefined}
+              title={loc.isExternal ? tx(`外部文件: ${loc.filePath}`, `External: ${loc.filePath}`) : undefined}
             >
               <span
                 style={{

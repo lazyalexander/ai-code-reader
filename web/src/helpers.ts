@@ -198,3 +198,23 @@ export function saveWindowSessionState(
   }
 }
 
+/**
+ * Resolves whether this window/tab should auto-open a project on startup:
+ * - Opens when the URL explicitly passes `?project=<id>` or this window already has `sessionStorage` state.
+ * - Never auto-jumps into the most recently opened project on a clean launch.
+ */
+export function resolveInitialProjectId(
+  projectIds: readonly string[],
+  urlState: Pick<WindowUrlState, 'projectId'>,
+  winSession: Pick<WindowSessionState, 'activeProjectId'>
+): string | undefined {
+  const idSet = new Set(projectIds);
+  if (urlState.projectId && idSet.has(urlState.projectId)) {
+    return urlState.projectId;
+  }
+  if (winSession.activeProjectId && idSet.has(winSession.activeProjectId)) {
+    return winSession.activeProjectId;
+  }
+  return undefined;
+}
+

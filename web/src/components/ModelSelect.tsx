@@ -1,4 +1,5 @@
 import { useState, type CSSProperties } from 'react';
+import { useI18n } from '../i18n';
 import { mergeModelOptions } from '../models';
 
 interface ModelSelectProps {
@@ -18,11 +19,13 @@ export function ModelSelect({
   disabled,
   style,
 }: ModelSelectProps) {
+  const { locale, tx } = useI18n();
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState('');
 
   const options = mergeModelOptions(
-    customModels.includes(value) ? customModels : [...customModels, value]
+    customModels.includes(value) ? customModels : [...customModels, value],
+    locale
   );
 
   const commitCustom = () => {
@@ -40,7 +43,7 @@ export function ModelSelect({
         autoFocus
         className="input"
         style={{ fontSize: 11, padding: '2px 6px', minWidth: 140, fontFamily: 'var(--font-mono)', ...style }}
-        placeholder="输入模型 ID 回车"
+        placeholder={tx('输入模型 ID 回车', 'Model ID + Enter')}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commitCustom}
@@ -77,7 +80,7 @@ export function ModelSelect({
           {m.label}
         </option>
       ))}
-      <option value="__custom__">+ 自定义模型 ID...</option>
+      <option value="__custom__">{tx('+ 自定义模型 ID...', '+ Custom model ID...')}</option>
     </select>
   );
 }

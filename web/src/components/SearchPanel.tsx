@@ -1,6 +1,7 @@
 import { Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { SearchMatch } from '../types';
 
 interface SearchPanelProps {
@@ -9,6 +10,7 @@ interface SearchPanelProps {
 }
 
 export function SearchPanel({ projectId, onSelectMatch }: SearchPanelProps) {
+  const { tx } = useI18n();
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<SearchMatch[]>([]);
   const [loading, setLoading] = useState(false);
@@ -51,7 +53,7 @@ export function SearchPanel({ projectId, onSelectMatch }: SearchPanelProps) {
         <input
           className="input"
           style={{ flex: 1, minWidth: 0 }}
-          placeholder="ripgrep 搜索符号或关键字..."
+          placeholder={tx('ripgrep 搜索符号或关键字...', 'Search symbols or keywords with ripgrep...')}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -60,7 +62,7 @@ export function SearchPanel({ projectId, onSelectMatch }: SearchPanelProps) {
         </button>
       </form>
 
-      {loading && <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>搜索中...</div>}
+      {loading && <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>{tx('搜索中...', 'Searching...')}</div>}
       {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>{error}</div>}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

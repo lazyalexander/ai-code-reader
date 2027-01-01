@@ -4,9 +4,32 @@ export type AnnotationSource = 'ai_generated' | 'from_qa' | 'user_note';
 
 export type AttachmentMode = 'external' | 'repo_local';
 
+export type HarnessPromptMode = 'arg' | 'stdin';
+export type HarnessOutputMode = 'auto' | 'ndjson' | 'plain-text';
+
+export interface HarnessConfig {
+  id: string;
+  name: string;
+  builtin?: boolean;
+  command: string;
+  argsTemplate: string[];
+  resumeArgsTemplate?: string[];
+  promptMode: HarnessPromptMode;
+  outputMode: HarnessOutputMode;
+  description?: string;
+  env?: Record<string, string>;
+}
+
+export interface HarnessStatus extends HarnessConfig {
+  installed: boolean;
+  resolvedPath: string | null;
+}
+
 export interface AppSettings {
   workspaceRoots: string[];
   attachmentsRoot: string;
+  defaultHarnessId: string;
+  customHarnesses: HarnessConfig[];
 }
 
 export interface WorkspaceRepo {
@@ -30,6 +53,7 @@ export interface Project {
   id: string;
   name: string;
   rootPath: string;
+  harnessId: string | null;
   agyConversationId: string | null;
   pinnedCommit: string | null;
   attachmentMode: AttachmentMode;

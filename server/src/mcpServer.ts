@@ -333,7 +333,7 @@ export function createReaderMcpServer(db: ReaderDatabase): McpServer {
       inputSchema: {
         projectId: z.string().optional(),
         rootPath: z.string().optional(),
-        title: z.string().describe('Guide title, e.g. "专题 · KV Cache 分配与 Prefix Caching"'),
+        title: z.string().describe('Guide title, e.g. "Topic · Core Request Lifecycle & Caching"'),
         mode: z.enum(['top_down', 'bottom_up']).default('top_down'),
         scopePrefix: z.string().optional(),
         files: z

@@ -35,6 +35,15 @@ export async function pickDesktopDirectory(title = '选择目录'): Promise<stri
   return typeof selected === 'string' ? selected : null;
 }
 
+export async function setDesktopMenuLocale(locale: 'zh' | 'en'): Promise<void> {
+  if (!isTauriDesktop()) return;
+  try {
+    await invoke('set_app_locale', { locale });
+  } catch {
+    // ignore if command unsupported
+  }
+}
+
 export async function revealInFinder(targetPath: string): Promise<void> {
   if (!isTauriDesktop()) return;
   await invoke('reveal_in_finder', { path: targetPath });

@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { useI18n } from '../i18n';
 import type { LspSymbolNode } from '../types';
 
 interface OutlinePanelProps {
@@ -42,6 +43,7 @@ export function OutlinePanel({
   loading,
   onJumpToLine,
 }: OutlinePanelProps) {
+  const { tx } = useI18n();
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
@@ -115,13 +117,15 @@ export function OutlinePanel({
     });
 
   if (!filePath) {
-    return <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>请先打开一个文件。</div>;
+    return <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>{tx('请先打开一个文件。', 'Open a file first.')}</div>;
   }
 
   if (!filePath.endsWith('.py') && !filePath.endsWith('.pyi')) {
     return (
       <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>
-        当前大纲仅支持 Python 文件（<code>.py</code> / <code>.pyi</code>）。
+        {tx('当前大纲仅支持 Python 文件（', 'Outline currently supports Python files (')}
+        <code>.py</code> / <code>.pyi</code>
+        {tx('）。', ') only.')}
       </div>
     );
   }
@@ -131,18 +135,18 @@ export function OutlinePanel({
       <input
         className="input"
         style={{ fontSize: 12 }}
-        placeholder="过滤类或函数名..."
+        placeholder={tx('过滤类或函数名...', 'Filter classes or functions...')}
         value={filter}
         onChange={(e) => setFilter(e.target.value)}
       />
       {loading && (
         <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 4 }}>
-          Pyright 正在解析符号大纲...
+          {tx('Pyright 正在解析符号大纲...', 'Resolving symbols via Pyright...')}
         </div>
       )}
       {!loading && filtered.length === 0 && (
         <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 4 }}>
-          未找到匹配的符号。
+          {tx('未找到匹配的符号。', 'No matching symbols.')}
         </div>
       )}
       <div>{renderNodes(filtered, 0)}</div>

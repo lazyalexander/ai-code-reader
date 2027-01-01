@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { initDesktopBridge } from './desktop';
+import { LocaleProvider, loadSavedLocale } from './i18n';
 import './styles.css';
 
 try {
@@ -9,6 +10,7 @@ try {
   if (savedTheme === 'light' || savedTheme === 'dark') {
     document.documentElement.dataset.theme = savedTheme;
   }
+  document.documentElement.lang = loadSavedLocale() === 'en' ? 'en' : 'zh-CN';
 } catch {
   // ignore storage errors
 }
@@ -16,7 +18,9 @@ try {
 void initDesktopBridge().finally(() => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <App />
+      <LocaleProvider>
+        <App />
+      </LocaleProvider>
     </StrictMode>
   );
 });

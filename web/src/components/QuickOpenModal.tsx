@@ -1,5 +1,6 @@
 import { FileCode2, Search, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 import type { FileBadge } from '../readingStatus';
 
 interface QuickOpenModalProps {
@@ -54,6 +55,7 @@ export function QuickOpenModal({
   onSelect,
   onClose,
 }: QuickOpenModalProps) {
+  const { tx } = useI18n();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -147,12 +149,15 @@ export function QuickOpenModal({
           <input
             ref={inputRef}
             className="quick-open-input"
-            placeholder="输入文件名或路径模糊搜索... (↑↓ 选择 · Enter 打开 · Esc 关闭)"
+            placeholder={tx(
+              '输入文件名或路径模糊搜索... (↑↓ 选择 · Enter 打开 · Esc 关闭)',
+              'Fuzzy search by file name or path... (↑↓ Select · Enter Open · Esc Close)'
+            )}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
           />
-          <button type="button" className="btn-ghost" onClick={onClose} title="关闭 (Esc)">
+          <button type="button" className="btn-ghost" onClick={onClose} title={tx('关闭 (Esc)', 'Close (Esc)')}>
             <X size={14} />
           </button>
         </div>
@@ -160,11 +165,11 @@ export function QuickOpenModal({
         <div ref={listRef} className="quick-open-list">
           {loading && files.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-muted)', fontSize: 12, textAlign: 'center' }}>
-              正在索引仓库文件...
+              {tx('正在索引仓库文件...', 'Indexing repository files...')}
             </div>
           ) : results.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-muted)', fontSize: 12, textAlign: 'center' }}>
-              没有匹配的文件
+              {tx('没有匹配的文件', 'No matching files')}
             </div>
           ) : (
             results.map((fp, idx) => {
@@ -217,8 +222,8 @@ export function QuickOpenModal({
           )}
         </div>
         <div className="quick-open-footer">
-          <span>已索引 {files.length} 个文件</span>
-          <span>显示前 {results.length} 条</span>
+          <span>{tx(`已索引 ${files.length} 个文件`, `${files.length} files indexed`)}</span>
+          <span>{tx(`显示前 ${results.length} 条`, `Showing ${results.length}`)}</span>
         </div>
       </div>
     </div>

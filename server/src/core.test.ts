@@ -20,6 +20,22 @@ import {
   parseSymbolQuery,
   resolveSymbolWithContext,
 } from './symbolResolver.js';
+import {
+  isJsEntrypoint,
+  isPidAlive,
+  parsePortEnv,
+  readRuntimeDescriptor,
+  removeRuntimeDescriptorIfOwned,
+  resolveBundledResource,
+  writeRuntimeDescriptor,
+} from './runtime.js';
+import { discoverLiveMcpTarget } from './mcpBridge.js';
+import {
+  expandArgsTemplate,
+  listAllHarnesses,
+  parseStructuredEventLine,
+  runHarnessStream,
+} from './harnessRunner.js';
 
 describe('fsReader security & validation', () => {
   it('blocks path traversal and symlink escape outside project root', () => {
@@ -324,7 +340,7 @@ describe('githubReader & cache', () => {
       owner: 'vllm-project',
       repo: 'vllm',
     });
-    assert.equal(parseGitHubOwnerRepo('/Users/zhuzhuri/Projects/vllm'), null);
+    assert.equal(parseGitHubOwnerRepo('/Users/demo/Projects/sample-repo'), null);
 
     const entries = buildTreeEntriesFromPaths(
       ['README.md', 'vllm/v1/core.py', 'vllm/v1/sched.py', 'vllm/__init__.py'],
@@ -757,6 +773,286 @@ describe('workspace roots & project attachment directories', () => {
       assert.equal(files[0].name, 'guide.md');
       db.close();
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('runtime descriptor, resource resolution & MCP discovery', () => {
+  it('parses PORT=0 cleanly and manages owned runtime.json lifecycle', () => {
+    assert.equal(parsePortEnv('0', 3456), 0);
+    assert.equal(parsePortEnv('', 3456), 3456);
+    assert.equal(parsePortEnv(undefined, 3456), 3456);
+    assert.equal(parsePortEnv('not-a-port', 3456), 3456);
+    assert.equal(parsePortEnv('54321', 3456), 54321);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-runtime-'));
+    try {
+      const runtimeFile = path.join(tmpDir, 'runtime.json');
+      writeRuntimeDescriptor(runtimeFile, {
+        app: 'gloss',
+        pid: process.pid,
+        port: 54321,
+        host: '127.0.0.1',
+        mcpUrl: 'http://127.0.0.1:54321/mcp',
+        ownedBy: 'desktop',
+        updatedAt: new Date().toISOString(),
+      });
+      const loaded = readRuntimeDescriptor(runtimeFile);
+      assert.equal(loaded?.port, 54321);
+      assert.equal(loaded?.ownedBy, 'desktop');
+      assert.equal(isPidAlive(process.pid), true);
+      assert.equal(isPidAlive(99999999), false);
+
+      // Should not remove descriptor owned by a different PID
+      assert.equal(removeRuntimeDescriptorIfOwned(runtimeFile, process.pid + 1), false);
+      assert.equal(fs.existsSync(runtimeFile), true);
+      assert.equal(removeRuntimeDescriptorIfOwned(runtimeFile, process.pid), true);
+      assert.equal(fs.existsSync(runtimeFile), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves GLOSS_RESOURCE_DIR resources first and classifies JS entrypoints', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-res-'));
+    const prev = process.env.GLOSS_RESOURCE_DIR;
+    try {
+      const pyScript = path.join(tmpDir, 'scripts', 'py_dep_graph.py');
+      fs.mkdirSync(path.dirname(pyScript), { recursive: true });
+      fs.writeFileSync(pyScript, 'print(1)\n', 'utf8');
+      process.env.GLOSS_RESOURCE_DIR = tmpDir;
+
+      assert.equal(
+        resolveBundledResource(['scripts/py_dep_graph.py'], '/nonexistent'),
+        pyScript
+      );
+      assert.equal(isJsEntrypoint('/app/pyright/langserver.index.js'), true);
+      assert.equal(isJsEntrypoint('/usr/local/bin/pyright-langserver'), false);
+    } finally {
+      if (prev === undefined) delete process.env.GLOSS_RESOURCE_DIR;
+      else process.env.GLOSS_RESOURCE_DIR = prev;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores dead PIDs when discovering live MCP target', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-mcp-'));
+    try {
+      const runtimeFile = path.join(tmpDir, 'runtime.json');
+      writeRuntimeDescriptor(runtimeFile, {
+        app: 'gloss',
+        pid: 99999999,
+        port: 54321,
+        host: '127.0.0.1',
+        mcpUrl: 'http://127.0.0.1:54321/mcp',
+        ownedBy: 'desktop',
+        updatedAt: new Date().toISOString(),
+      });
+      const target = await discoverLiveMcpTarget(runtimeFile, 100);
+      assert.equal(target, null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('multi-harness pluggable runner & DB persistence', () => {
+  it('expands arg templates safely and omits empty optional flags', () => {
+    const noModel = expandArgsTemplate(
+      ['-p', '{prompt}', '--model', '{model}', '--conversation', '{sessionId}'],
+      { prompt: 'hello', model: '', rootPath: '/repo', sessionId: null },
+      'arg'
+    );
+    assert.deepEqual(noModel, ['-p', 'hello']);
+
+    const withBoth = expandArgsTemplate(
+      ['-p', '{prompt}', '--model', '{model}', '--conversation', '{sessionId}'],
+      { prompt: 'hello', model: 'gpt-5', rootPath: '/repo', sessionId: 'sess-9' },
+      'arg'
+    );
+    assert.deepEqual(withBoth, [
+      '-p',
+      'hello',
+      '--model',
+      'gpt-5',
+      '--conversation',
+      'sess-9',
+    ]);
+
+    const stdinNoPrompt = expandArgsTemplate(['--cwd', '{rootPath}'], { prompt: 'hi', rootPath: '/r' }, 'stdin');
+    assert.deepEqual(stdinNoPrompt, ['--cwd', '/r']);
+  });
+
+  it('parses Codex JSONL and Claude stream-json events without duplicating deltas', () => {
+    const events: string[] = [];
+    const sessions: string[] = [];
+    const state = {
+      harnessId: 'codex',
+      fullText: '',
+      capturedSessionId: null as string | null,
+      codexItemText: new Map<string, string>(),
+      sawResultEvent: false,
+    };
+    parseStructuredEventLine(
+      JSON.stringify({ type: 'thread.started', thread_id: 'thr_123' }),
+      state,
+      (ev) => events.push(ev.type),
+      (sid) => sessions.push(sid)
+    );
+    parseStructuredEventLine(
+      JSON.stringify({
+        type: 'item.updated',
+        item: { id: 'msg1', type: 'agent_message', text: 'Hello' },
+      }),
+      state,
+      (ev) => {
+        if (ev.type === 'delta') events.push(`d:${ev.text}`);
+      },
+      () => {}
+    );
+    parseStructuredEventLine(
+      JSON.stringify({
+        type: 'item.completed',
+        item: { id: 'msg1', type: 'agent_message', text: 'Hello world' },
+      }),
+      state,
+      (ev) => {
+        if (ev.type === 'delta') events.push(`d:${ev.text}`);
+      },
+      () => {}
+    );
+    parseStructuredEventLine(
+      JSON.stringify({ type: 'turn.completed' }),
+      state,
+      (ev) => events.push(ev.type),
+      () => {}
+    );
+    assert.deepEqual(sessions, ['thr_123']);
+    assert.equal(state.fullText, 'Hello world');
+    assert.deepEqual(events, ['init', 'd:Hello', 'd: world', 'result']);
+
+    const claudeState = {
+      harnessId: 'claude',
+      fullText: '',
+      capturedSessionId: null as string | null,
+      codexItemText: new Map<string, string>(),
+      sawResultEvent: false,
+    };
+    parseStructuredEventLine(
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl_abc' }),
+      claudeState,
+      () => {},
+      () => {}
+    );
+    parseStructuredEventLine(
+      JSON.stringify({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Claude reply' } },
+      }),
+      claudeState,
+      () => {},
+      () => {}
+    );
+    assert.equal(claudeState.capturedSessionId, 'cl_abc');
+    assert.equal(claudeState.fullText, 'Claude reply');
+  });
+
+  it('switches project harness cleanly, isolates sessions, and supports custom stdin plain-text CLI', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-harness-'));
+    const prevCodex = process.env.CODEX_BIN;
+    try {
+      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const project = db.upsertProject(tmpDir, 'harness-proj');
+
+      // Seed prior study context (from agy)
+      db.setProjectHarnessSession(project.id, 'agy', 'agy-conv-1');
+      db.addQaMessage({
+        projectId: project.id,
+        filePath: 'src/main.rs',
+        startLine: 1,
+        endLine: 5,
+        question: 'How does startup work?',
+        answerMd: 'Bootstraps Tokio runtime.',
+      });
+
+      // Mock Codex CLI binary
+      const codexJs = path.join(tmpDir, 'mock-codex.mjs');
+      fs.writeFileSync(
+        codexJs,
+        `console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-thr-99' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Codex took over: ' + process.argv.slice(2).join(' ').includes('Prior Study Context') } }));
+console.log(JSON.stringify({ type: 'turn.completed' }));
+`,
+        'utf8'
+      );
+      const codexBin = path.join(tmpDir, 'mock-codex.sh');
+      fs.writeFileSync(codexBin, `#!/bin/sh\nexec "${process.execPath}" "${codexJs}" "$@"\n`, {
+        mode: 0o755,
+      });
+      process.env.CODEX_BIN = codexBin;
+
+      const updatedProj = db.setProjectHarnessId(project.id, 'codex')!;
+      assert.equal(updatedProj.harnessId, 'codex');
+
+      const codexRes = await runHarnessStream(
+        db,
+        { project: updatedProj, context: null, action: 'qa', prompt: 'explain startup' },
+        () => {}
+      ).done;
+      assert.equal(codexRes.conversationId, 'codex-thr-99');
+      assert.equal(codexRes.fullText, 'Codex took over: true');
+      // Preserves agy session untouched while storing codex session separately
+      assert.equal(db.getProjectHarnessSession(project.id, 'agy'), 'agy-conv-1');
+      assert.equal(db.getProjectHarnessSession(project.id, 'codex'), 'codex-thr-99');
+
+      // Custom stdin + plain-text CLI harness
+      const customJs = path.join(tmpDir, 'custom-cli.mjs');
+      fs.writeFileSync(
+        customJs,
+        `let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => input += d);
+process.stdin.on('end', () => {
+  process.stdout.write('custom ok len=' + input.length + '\\n');
+});
+`,
+        'utf8'
+      );
+      const customBin = path.join(tmpDir, 'custom-cli.sh');
+      fs.writeFileSync(customBin, `#!/bin/sh\nexec "${process.execPath}" "${customJs}" "$@"\n`, {
+        mode: 0o755,
+      });
+
+      db.updateAppSettings({
+        defaultHarnessId: 'agy',
+        customHarnesses: [
+          {
+            id: 'my-agent',
+            name: 'My Agent',
+            command: customBin,
+            argsTemplate: ['--root', '{rootPath}'],
+            promptMode: 'stdin',
+            outputMode: 'plain-text',
+          },
+        ],
+      });
+
+      const list = listAllHarnesses(db);
+      assert.ok(list.harnesses.some((h) => h.id === 'my-agent' && h.installed === true));
+
+      const projCustom = db.setProjectHarnessId(project.id, 'my-agent')!;
+      const customRes = await runHarnessStream(
+        db,
+        { project: projCustom, context: null, action: 'qa', prompt: 'custom question' },
+        () => {}
+      ).done;
+      assert.ok(customRes.fullText.startsWith('custom ok len='));
+
+      db.close();
+    } finally {
+      if (prevCodex === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevCodex;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

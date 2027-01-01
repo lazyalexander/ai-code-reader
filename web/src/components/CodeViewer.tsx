@@ -26,7 +26,20 @@ import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { isEditableTarget } from '../helpers';
-import type { Annotation, LspLocation, ReadingTrailEntry } from '../types';
+import { tr, useI18n } from '../i18n';
+import {
+  ensureMonacoShiki,
+  ensureShikiLanguage,
+  THEME_PARCHMENT_LIGHT,
+  THEME_TOKYO_SLATE,
+} from '../highlighter';
+import {
+  collectSemanticTokens,
+  encodeSemanticTokens,
+  SEMANTIC_TOKEN_MODIFIERS,
+  SEMANTIC_TOKEN_TYPES,
+} from '../semanticTokens';
+import type { Annotation, LspLocation, LspSymbolNode, ReadingTrailEntry } from '../types';
 import { ExplainPopover } from './ExplainPopover';
 import { GlossLogo } from './GlossLogo';
 import { TrailPopover } from './TrailPopover';
@@ -41,35 +54,104 @@ import { TrailPopover } from './TrailPopover';
 
 loader.config({ monaco });
 
+const SEMANTIC_LANGUAGES = [
+  'python',
+  'rust',
+  'typescript',
+  'tsx',
+  'javascript',
+  'jsx',
+  'cpp',
+  'c',
+  'go',
+  'java',
+  'swift',
+  'zig',
+  'ruby',
+  'php',
+  'scala',
+  'kotlin',
+  'dart',
+  'solidity',
+];
+
+const semanticSymbolsByUri = new Map<string, LspSymbolNode[]>();
+const semanticRefreshEmitter = new monaco.Emitter<void>();
+let semanticProviderRegistered = false;
+
+function ensureSemanticProviderRegistered() {
+  if (semanticProviderRegistered) return;
+  semanticProviderRegistered = true;
+
+  for (const langId of SEMANTIC_LANGUAGES) {
+    if (!monaco.languages.getLanguages().some((l) => l.id === langId)) {
+      monaco.languages.register({ id: langId });
+    }
+  }
+
+  monaco.languages.registerDocumentSemanticTokensProvider(SEMANTIC_LANGUAGES, {
+    onDidChange: semanticRefreshEmitter.event,
+    getLegend() {
+      return {
+        tokenTypes: [...SEMANTIC_TOKEN_TYPES],
+        tokenModifiers: [...SEMANTIC_TOKEN_MODIFIERS],
+      };
+    },
+    provideDocumentSemanticTokens(model) {
+      const text = model.getValue();
+      const langId = model.getLanguageId();
+      const lspSymbols = semanticSymbolsByUri.get(model.uri.toString());
+      const raw = collectSemanticTokens(text, langId, lspSymbols);
+      return {
+        data: encodeSemanticTokens(raw),
+      };
+    },
+    releaseDocumentSemanticTokens() {},
+  });
+}
+
 monaco.editor.defineTheme('gloss-tokyo-slate', {
   base: 'vs-dark',
   inherit: true,
   rules: [
-    { token: 'comment', foreground: '687294', fontStyle: 'italic' },
-    { token: 'keyword', foreground: 'bb9af7' },
-    { token: 'string', foreground: '9ece6a' },
-    { token: 'number', foreground: 'e0af68' },
-    { token: 'type', foreground: '73daca' },
-    { token: 'identifier', foreground: 'e2e8f5' },
+    { token: 'comment', foreground: '8493b8', fontStyle: 'italic' },
+    { token: 'keyword', foreground: 'cca6ff' },
+    { token: 'keyword.control', foreground: 'cca6ff' },
+    { token: 'storage', foreground: 'cca6ff' },
+    { token: 'string', foreground: 'a3e675' },
+    { token: 'string.escape', foreground: '7be8d6' },
+    { token: 'number', foreground: 'ff9e64' },
+    { token: 'constant', foreground: 'ff9e64' },
+    { token: 'type', foreground: '2dd4bf' },
+    { token: 'type.identifier', foreground: '2dd4bf' },
+    { token: 'support.class', foreground: '2dd4bf' },
+    { token: 'function', foreground: '7eb6ff' },
+    { token: 'entity.name.function', foreground: '7eb6ff' },
+    { token: 'support.function', foreground: '7eb6ff' },
+    { token: 'attribute', foreground: 'f2c478' },
+    { token: 'annotation', foreground: 'f2c478' },
+    { token: 'variable', foreground: 'f2f6ff' },
+    { token: 'identifier', foreground: 'f2f6ff' },
+    { token: 'operator', foreground: '89ddff' },
     { token: 'delimiter', foreground: '89ddff' },
   ],
   colors: {
     'editor.background': '#0f111a',
-    'editor.foreground': '#e2e8f5',
+    'editor.foreground': '#f2f6ff',
     'editorGutter.background': '#111420',
-    'editorLineNumber.foreground': '#515a75',
-    'editorLineNumber.activeForeground': '#7aa2f7',
+    'editorLineNumber.foreground': '#7382a8',
+    'editorLineNumber.activeForeground': '#99bfff',
     'editor.lineHighlightBackground': '#171b29',
-    'editor.lineHighlightBorder': '#24293d',
-    'editor.selectionBackground': '#7aa2f73b',
-    'editor.inactiveSelectionBackground': '#7aa2f722',
-    'editorCursor.foreground': '#7aa2f7',
-    'editorIndentGuide.background1': '#1f2437',
-    'editorIndentGuide.activeBackground1': '#7aa2f777',
+    'editor.lineHighlightBorder': '#2a3149',
+    'editor.selectionBackground': '#7aa2f744',
+    'editor.inactiveSelectionBackground': '#7aa2f728',
+    'editorCursor.foreground': '#8ab4ff',
+    'editorIndentGuide.background1': '#22283d',
+    'editorIndentGuide.activeBackground1': '#8ab4ff88',
     'editorWidget.background': '#151824',
-    'editorWidget.border': '#333c59',
+    'editorWidget.border': '#3a4466',
     'editorHoverWidget.background': '#151824',
-    'editorHoverWidget.border': '#7aa2f766',
+    'editorHoverWidget.border': '#8ab4ff77',
     'minimap.background': '#0f111a',
   },
 });
@@ -78,31 +160,44 @@ monaco.editor.defineTheme('gloss-parchment-light', {
   base: 'vs',
   inherit: true,
   rules: [
-    { token: 'comment', foreground: '7a7f8e', fontStyle: 'italic' },
-    { token: 'keyword', foreground: '7c3aed' },
-    { token: 'string', foreground: '15803d' },
+    { token: 'comment', foreground: '4c566a', fontStyle: 'italic' },
+    { token: 'keyword', foreground: '7218cf' },
+    { token: 'keyword.control', foreground: '7218cf' },
+    { token: 'storage', foreground: '7218cf' },
+    { token: 'string', foreground: '0d6b30' },
+    { token: 'string.escape', foreground: '0e7490' },
     { token: 'number', foreground: 'b45309' },
-    { token: 'type', foreground: '0f766e' },
-    { token: 'identifier', foreground: '1e2028' },
-    { token: 'delimiter', foreground: '4b5563' },
+    { token: 'constant', foreground: 'b45309' },
+    { token: 'type', foreground: '0e7490' },
+    { token: 'type.identifier', foreground: '0e7490' },
+    { token: 'support.class', foreground: '0e7490' },
+    { token: 'function', foreground: '184dc4' },
+    { token: 'entity.name.function', foreground: '184dc4' },
+    { token: 'support.function', foreground: '184dc4' },
+    { token: 'attribute', foreground: '9a3412' },
+    { token: 'annotation', foreground: '9a3412' },
+    { token: 'variable', foreground: '0f1219' },
+    { token: 'identifier', foreground: '0f1219' },
+    { token: 'operator', foreground: '334155' },
+    { token: 'delimiter', foreground: '334155' },
   ],
   colors: {
     'editor.background': '#f4f1ea',
-    'editor.foreground': '#1e2028',
+    'editor.foreground': '#0f1219',
     'editorGutter.background': '#efeae0',
-    'editorLineNumber.foreground': '#9498a6',
-    'editorLineNumber.activeForeground': '#2e6be6',
+    'editorLineNumber.foreground': '#647084',
+    'editorLineNumber.activeForeground': '#1854cc',
     'editor.lineHighlightBackground': '#eae4d7',
-    'editor.lineHighlightBorder': '#dcd4c3',
-    'editor.selectionBackground': '#2e6be62e',
-    'editor.inactiveSelectionBackground': '#2e6be61a',
-    'editorCursor.foreground': '#2e6be6',
-    'editorIndentGuide.background1': '#e2dccd',
-    'editorIndentGuide.activeBackground1': '#2e6be666',
+    'editor.lineHighlightBorder': '#d4cbb8',
+    'editor.selectionBackground': '#1854cc33',
+    'editor.inactiveSelectionBackground': '#1854cc1c',
+    'editorCursor.foreground': '#1854cc',
+    'editorIndentGuide.background1': '#dcd5c5',
+    'editorIndentGuide.activeBackground1': '#1854cc77',
     'editorWidget.background': '#fbf9f4',
-    'editorWidget.border': '#cfc8b8',
+    'editorWidget.border': '#c2baa8',
     'editorHoverWidget.background': '#fbf9f4',
-    'editorHoverWidget.border': '#2e6be655',
+    'editorHoverWidget.border': '#1854cc66',
     'minimap.background': '#f4f1ea',
   },
 });
@@ -137,6 +232,8 @@ interface CodeViewerProps {
   onAddCustomModel: (model: string) => void;
   showOverview?: boolean;
   theme?: 'dark' | 'light';
+  harnessName?: string;
+  outlineSymbols?: LspSymbolNode[];
   overviewSlot?: ReactNode;
   onOpenOverview?: () => void;
   viewCommit?: string | null;
@@ -168,19 +265,28 @@ interface CodeViewerProps {
 
 function detectLanguage(filePath: string | null): string {
   if (!filePath) return 'plaintext';
-  const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+  const base = filePath.split('/').pop()?.toLowerCase() ?? '';
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile';
+  if (base === 'makefile' || base === 'gnumakefile') return 'makefile';
+  if (base === 'cmakelists.txt') return 'cmake';
+  const ext = base.split('.').pop() ?? '';
   const map: Record<string, string> = {
     py: 'python',
+    pyi: 'python',
     ts: 'typescript',
-    tsx: 'typescript',
+    tsx: 'tsx',
     js: 'javascript',
-    jsx: 'javascript',
+    jsx: 'jsx',
+    mjs: 'javascript',
+    cjs: 'javascript',
     json: 'json',
     md: 'markdown',
+    mdx: 'markdown',
     yaml: 'yaml',
     yml: 'yaml',
     sh: 'shell',
     bash: 'shell',
+    zsh: 'shell',
     rs: 'rust',
     go: 'go',
     cpp: 'cpp',
@@ -192,9 +298,19 @@ function detectLanguage(filePath: string | null): string {
     h: 'cpp',
     hpp: 'cpp',
     sql: 'sql',
-    toml: 'ini',
+    toml: 'toml',
+    ini: 'ini',
     css: 'css',
     html: 'html',
+    swift: 'swift',
+    zig: 'zig',
+    proto: 'proto',
+    cmake: 'cmake',
+    java: 'java',
+    rb: 'ruby',
+    kt: 'kotlin',
+    diff: 'diff',
+    patch: 'diff',
   };
   return map[ext] ?? 'plaintext';
 }
@@ -231,6 +347,8 @@ export function CodeViewer({
   onAddCustomModel,
   showOverview = false,
   theme = 'dark',
+  harnessName = 'agy',
+  outlineSymbols,
   overviewSlot,
   onOpenOverview,
   viewCommit,
@@ -251,6 +369,9 @@ export function CodeViewer({
   onUpdateAnnotation,
   onPinAnnotation,
 }: CodeViewerProps) {
+  const { locale, tx } = useI18n();
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const editorBodyRef = useRef<HTMLDivElement | null>(null);
   const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
@@ -328,6 +449,31 @@ export function CodeViewer({
   const openAskPopoverRef = useRef(openAskPopover);
   openAskPopoverRef.current = openAskPopover;
 
+  useEffect(() => {
+    if (!filePath) return;
+    const uri = `codereader:///${projectId}/${filePath}`;
+    if (outlineSymbols && outlineSymbols.length > 0) {
+      semanticSymbolsByUri.set(uri, outlineSymbols);
+    } else {
+      semanticSymbolsByUri.delete(uri);
+    }
+    semanticRefreshEmitter.fire();
+
+    const lang = detectLanguage(filePath);
+    const activeTheme = theme === 'light' ? THEME_PARCHMENT_LIGHT : THEME_TOKYO_SLATE;
+    void ensureMonacoShiki(monaco, activeTheme).then(async (justInitialized) => {
+      const justLoadedLang = await ensureShikiLanguage(monaco, lang);
+      const editor = editorRef.current;
+      const m = editor?.getModel();
+      if ((justInitialized || justLoadedLang) && m && m.uri.toString() === uri) {
+        monaco.editor.setModelLanguage(m, 'plaintext');
+        monaco.editor.setModelLanguage(m, lang);
+      }
+      monaco.editor.setTheme(theme === 'light' ? THEME_PARCHMENT_LIGHT : THEME_TOKYO_SLATE);
+      semanticRefreshEmitter.fire();
+    });
+  }, [projectId, filePath, outlineSymbols, theme]);
+
   // Editor-scoped shortcuts: Option+A (toggle annotations), Cmd+K (explain/ask), Cmd+Shift+M (note)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -336,7 +482,11 @@ export function CodeViewer({
         e.preventDefault();
         setShowAnnotations((prev) => {
           const next = !prev;
-          onNotifyRef.current(next ? '已显示行内注释' : '已隐藏行内注释');
+          onNotifyRef.current(
+            next
+              ? tr(localeRef.current, '已显示行内注释', 'Inline annotations shown')
+              : tr(localeRef.current, '已隐藏行内注释', 'Inline annotations hidden')
+          );
           return next;
         });
         return;
@@ -436,11 +586,23 @@ export function CodeViewer({
     const pos = editor.getPosition();
     if (!currentPath || !pos) return;
     if (viewCommitRef.current) {
-      onNotifyRef.current('历史只读版本暂不支持 Pyright 跳转，请切回工作区代码');
+      onNotifyRef.current(
+        tr(
+          localeRef.current,
+          '历史只读版本暂不支持 Pyright 跳转，请切回工作区代码',
+          'Pyright jump is unavailable on historical commits; switch back to workspace'
+        )
+      );
       return;
     }
     if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
-      onNotifyRef.current('当前仅支持 Python 文件的定义跳转');
+      onNotifyRef.current(
+        tr(
+          localeRef.current,
+          '当前仅支持 Python 文件的定义跳转',
+          'Go to Definition currently supports Python files only'
+        )
+      );
       return;
     }
     try {
@@ -451,12 +613,18 @@ export function CodeViewer({
         pos.column
       );
       if (locations.length === 0) {
-        onNotifyRef.current('未找到该符号的定义');
+        onNotifyRef.current(tr(localeRef.current, '未找到该符号的定义', 'Definition not found for this symbol'));
         return;
       }
       const first = locations[0];
       if (first.isExternal) {
-        onNotifyRef.current(`外部库定义: ${first.filePath}:${first.startLine}`);
+        onNotifyRef.current(
+          tr(
+            localeRef.current,
+            `外部库定义: ${first.filePath}:${first.startLine}`,
+            `External definition: ${first.filePath}:${first.startLine}`
+          )
+        );
         return;
       }
       onNavigateRef.current(first, currentPath, pos.lineNumber);
@@ -471,11 +639,23 @@ export function CodeViewer({
     const model = editor.getModel();
     if (!currentPath || !pos || !model) return;
     if (viewCommitRef.current) {
-      onNotifyRef.current('历史只读版本暂不支持 Pyright 引用查找，请切回工作区代码');
+      onNotifyRef.current(
+        tr(
+          localeRef.current,
+          '历史只读版本暂不支持 Pyright 引用查找，请切回工作区代码',
+          'Pyright references are unavailable on historical commits; switch back to workspace'
+        )
+      );
       return;
     }
     if (!currentPath.endsWith('.py') && !currentPath.endsWith('.pyi')) {
-      onNotifyRef.current('当前仅支持 Python 文件的引用查找');
+      onNotifyRef.current(
+        tr(
+          localeRef.current,
+          '当前仅支持 Python 文件的引用查找',
+          'Find References currently supports Python files only'
+        )
+      );
       return;
     }
     const word = model.getWordAtPosition(pos)?.word ?? `L${pos.lineNumber}`;
@@ -486,11 +666,27 @@ export function CodeViewer({
     editorRef.current = editor;
     decorationsRef.current = editor.createDecorationsCollection();
     viewZoneIdsRef.current = [];
+    ensureSemanticProviderRegistered();
     setEditorReadySeq((n) => n + 1);
+
+    const activeTheme = theme === 'light' ? THEME_PARCHMENT_LIGHT : THEME_TOKYO_SLATE;
+    void ensureMonacoShiki(monaco, activeTheme).then(async (justInitialized) => {
+      const m = editor.getModel();
+      if (m) {
+        const lang = m.getLanguageId();
+        const justLoadedLang = await ensureShikiLanguage(monaco, lang);
+        if (justInitialized || justLoadedLang) {
+          monaco.editor.setModelLanguage(m, 'plaintext');
+          monaco.editor.setModelLanguage(m, lang);
+        }
+        monaco.editor.setTheme(theme === 'light' ? THEME_PARCHMENT_LIGHT : THEME_TOKYO_SLATE);
+        semanticRefreshEmitter.fire();
+      }
+    });
 
     editor.addAction({
       id: 'codereader.gotoDefinition',
-      label: '转到定义 (Pyright)',
+      label: tr(localeRef.current, '转到定义 (Pyright)', 'Go to Definition (Pyright)'),
       keybindings: [monaco.KeyCode.F12],
       contextMenuGroupId: 'navigation',
       contextMenuOrder: 1,
@@ -499,7 +695,7 @@ export function CodeViewer({
 
     editor.addAction({
       id: 'codereader.findReferences',
-      label: '查找所有引用 (Pyright)',
+      label: tr(localeRef.current, '查找所有引用 (Pyright)', 'Find All References (Pyright)'),
       keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
       contextMenuGroupId: 'navigation',
       contextMenuOrder: 2,
@@ -508,7 +704,7 @@ export function CodeViewer({
 
     editor.addAction({
       id: 'codereader.addNote',
-      label: 'CodeReader: 添加行内笔记',
+      label: tr(localeRef.current, 'Gloss: 添加行内笔记', 'Gloss: Add Inline Note'),
       contextMenuGroupId: 'navigation',
       contextMenuOrder: 1.4,
       run: () => {
@@ -516,7 +712,9 @@ export function CodeViewer({
         const model = editor.getModel();
         const sel = editor.getSelection();
         if (!currentPath || !model || !sel || sel.isEmpty()) {
-          onNotifyRef.current('请先框选需要记笔记的代码行');
+          onNotifyRef.current(
+            tr(localeRef.current, '请先框选需要记笔记的代码行', 'Select code lines first to add a note')
+          );
           return;
         }
         const text = model.getValueInRange(sel);
@@ -627,7 +825,13 @@ export function CodeViewer({
           const links: monaco.languages.LocationLink[] = [];
           for (const loc of locations) {
             if (loc.isExternal) {
-              onNotifyRef.current(`外部库定义: ${loc.filePath}:${loc.startLine}`);
+              onNotifyRef.current(
+                tr(
+                  localeRef.current,
+                  `外部库定义: ${loc.filePath}:${loc.startLine}`,
+                  `External definition: ${loc.filePath}:${loc.startLine}`
+                )
+              );
               continue;
             }
             const targetUri = monaco.Uri.parse(`codereader:///${projectId}/${loc.filePath}`);
@@ -784,11 +988,11 @@ export function CodeViewer({
 
         const badge = document.createElement('span');
         badge.textContent = ann.layerId
-          ? `层: ${ann.layerName ?? 'Overlay'}`
+          ? tr(localeRef.current, `层: ${ann.layerName ?? 'Overlay'}`, `Layer: ${ann.layerName ?? 'Overlay'}`)
           : ann.sourceType === 'from_qa'
           ? 'Q&A'
           : ann.sourceType === 'user_note'
-          ? '笔记'
+          ? tr(localeRef.current, '笔记', 'Note')
           : 'AI';
         badge.style.fontSize = '10px';
         badge.style.padding = '1px 5px';
@@ -815,7 +1019,7 @@ export function CodeViewer({
 
         if (ann.anchorStatus === 'relocated') {
           const movedBadge = document.createElement('span');
-          movedBadge.textContent = '已自动重定位';
+          movedBadge.textContent = tr(localeRef.current, '已自动重定位', 'Relocated');
           movedBadge.style.fontSize = '10px';
           movedBadge.style.padding = '1px 5px';
           movedBadge.style.borderRadius = '4px';
@@ -824,7 +1028,7 @@ export function CodeViewer({
           left.appendChild(movedBadge);
         } else if (ann.anchorStatus === 'stale') {
           const staleBadge = document.createElement('span');
-          staleBadge.textContent = '代码已变更';
+          staleBadge.textContent = tr(localeRef.current, '代码已变更', 'Code changed');
           staleBadge.style.fontSize = '10px';
           staleBadge.style.padding = '1px 5px';
           staleBadge.style.borderRadius = '4px';
@@ -841,7 +1045,9 @@ export function CodeViewer({
         if (!isEditing) {
           const toggleBtn = document.createElement('button');
           toggleBtn.type = 'button';
-          toggleBtn.textContent = isCollapsed ? '展开' : '收起';
+          toggleBtn.textContent = isCollapsed
+            ? tr(localeRef.current, '展开', 'Expand')
+            : tr(localeRef.current, '收起', 'Collapse');
           toggleBtn.style.background = 'transparent';
           toggleBtn.style.border = '1px solid var(--border-strong)';
           toggleBtn.style.borderRadius = '4px';
@@ -857,7 +1063,7 @@ export function CodeViewer({
 
           const editBtn = document.createElement('button');
           editBtn.type = 'button';
-          editBtn.textContent = '编辑';
+          editBtn.textContent = tr(localeRef.current, '编辑', 'Edit');
           editBtn.style.background = 'transparent';
           editBtn.style.border = '1px solid var(--border-strong)';
           editBtn.style.borderRadius = '4px';
@@ -875,7 +1081,7 @@ export function CodeViewer({
 
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
-          delBtn.textContent = '删除';
+          delBtn.textContent = tr(localeRef.current, '删除', 'Delete');
           delBtn.style.background = 'transparent';
           delBtn.style.border = '1px solid var(--border-strong)';
           delBtn.style.borderRadius = '4px';
@@ -924,7 +1130,7 @@ export function CodeViewer({
           titleInput.type = 'text';
           titleInput.className = 'input';
           titleInput.value = draft.title;
-          titleInput.placeholder = '标题';
+          titleInput.placeholder = tr(localeRef.current, '标题', 'Title');
           titleInput.style.width = '100%';
           titleInput.style.fontSize = '12px';
           stopAll(titleInput);
@@ -932,7 +1138,11 @@ export function CodeViewer({
           const bodyTextarea = document.createElement('textarea');
           bodyTextarea.className = 'textarea';
           bodyTextarea.value = draft.contentMd;
-          bodyTextarea.placeholder = '注释正文（支持 Markdown，Cmd/Ctrl + Enter 保存）';
+          bodyTextarea.placeholder = tr(
+            localeRef.current,
+            '注释正文（支持 Markdown，Cmd/Ctrl + Enter 保存）',
+            'Annotation body (Markdown supported, Cmd/Ctrl + Enter to save)'
+          );
           bodyTextarea.style.width = '100%';
           bodyTextarea.style.minHeight = '76px';
           bodyTextarea.style.fontSize = '12px';
@@ -988,7 +1198,7 @@ export function CodeViewer({
           const cancelBtn = document.createElement('button');
           cancelBtn.type = 'button';
           cancelBtn.className = 'btn';
-          cancelBtn.textContent = '取消';
+          cancelBtn.textContent = tr(localeRef.current, '取消', 'Cancel');
           cancelBtn.style.fontSize = '11px';
           cancelBtn.style.padding = '3px 9px';
           cancelBtn.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1000,7 +1210,7 @@ export function CodeViewer({
           const saveBtn = document.createElement('button');
           saveBtn.type = 'button';
           saveBtn.className = 'btn btn-primary';
-          saveBtn.textContent = '保存';
+          saveBtn.textContent = tr(localeRef.current, '保存', 'Save');
           saveBtn.style.fontSize = '11px';
           saveBtn.style.padding = '3px 9px';
           saveBtn.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1038,7 +1248,7 @@ export function CodeViewer({
             const expandBtn = document.createElement('button');
             expandBtn.type = 'button';
             expandBtn.className = 'codereader-note-more-btn';
-            expandBtn.textContent = '展开全文';
+            expandBtn.textContent = tr(localeRef.current, '展开全文', 'Show more');
             expandBtn.addEventListener('mousedown', (e) => e.stopPropagation());
             expandBtn.addEventListener('click', (e) => {
               e.stopPropagation();
@@ -1056,7 +1266,7 @@ export function CodeViewer({
               const shrinkBtn = document.createElement('button');
               shrinkBtn.type = 'button';
               shrinkBtn.className = 'codereader-note-more-btn';
-              shrinkBtn.textContent = '收起全文';
+              shrinkBtn.textContent = tr(localeRef.current, '收起全文', 'Show less');
               shrinkBtn.addEventListener('mousedown', (e) => e.stopPropagation());
               shrinkBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -1108,7 +1318,7 @@ export function CodeViewer({
     });
 
     return () => cancelAnimationFrame(rafId);
-  }, [filePath, content, annotations, showAnnotations, collapsedIds, expandedLongIds, editingId, showOverview, editorReadySeq]);
+  }, [filePath, content, annotations, showAnnotations, collapsedIds, expandedLongIds, editingId, showOverview, editorReadySeq, locale]);
 
   // Close trail popover on Esc or outside click
   useEffect(() => {
@@ -1152,11 +1362,11 @@ export function CodeViewer({
           <div
             className={`file-tab ${showingOverview ? 'active' : ''}`}
             onClick={onOpenOverview}
-            title="项目阅读概览"
+            title={tx('项目阅读概览', 'Project Reading Overview')}
             style={{ flexShrink: 0 }}
           >
             <LayoutDashboard size={12} color={showingOverview ? '#60a5fa' : '#94a3b8'} style={{ flexShrink: 0 }} />
-            <span>概览</span>
+            <span>{tx('概览', 'Overview')}</span>
           </div>
         )}
         {openFiles.map((fp) => {
@@ -1174,7 +1384,7 @@ export function CodeViewer({
               <button
                 type="button"
                 className="file-tab-close"
-                title="关闭标签"
+                title={tx('关闭标签', 'Close tab')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onCloseTab(fp);
@@ -1194,7 +1404,7 @@ export function CodeViewer({
             className="btn-ghost"
             disabled={!canGoBack}
             onClick={onGoBack}
-            title="后退到上一位置 (Alt + ←)"
+            title={tx('后退到上一位置 (Alt + ←)', 'Go back (Alt + ←)')}
           >
             <ArrowLeft size={14} />
           </button>
@@ -1203,7 +1413,7 @@ export function CodeViewer({
             className="btn-ghost"
             disabled={!canGoForward}
             onClick={onGoForward}
-            title="前进到下一位置 (Alt + →)"
+            title={tx('前进到下一位置 (Alt + →)', 'Go forward (Alt + →)')}
           >
             <ArrowRight size={14} />
           </button>
@@ -1212,7 +1422,7 @@ export function CodeViewer({
             className={`btn-ghost ${showTrail ? 'btn-icon-active' : ''}`}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setShowTrail((v) => !v)}
-            title="查看持久化阅读轨迹"
+            title={tx('查看持久化阅读轨迹', 'View persistent reading trail')}
           >
             <Clock size={14} />
           </button>
@@ -1228,7 +1438,7 @@ export function CodeViewer({
                 </span>
               ))
             ) : (
-              <span>请从左侧文件树、文件路线或阅读序列中选择文件</span>
+              <span>{tx('请从左侧文件树、文件路线或阅读序列中选择文件', 'Select a file from the left tree, guide, or reading plan')}</span>
             )}
           </div>
         </div>
@@ -1241,20 +1451,20 @@ export function CodeViewer({
                 className="btn"
                 style={{ padding: '3px 7px', fontSize: 12 }}
                 onClick={() => editorRef.current && void triggerGoToDefinition(editorRef.current)}
-                title="转到光标处符号定义 (F12 / Cmd+点击)"
+                title={tx('转到光标处符号定义 (F12 / Cmd+点击)', 'Go to symbol definition (F12 / Cmd+Click)')}
               >
                 <Crosshair size={13} />
-                定义
+                {tx('定义', 'Def')}
               </button>
               <button
                 type="button"
                 className="btn"
                 style={{ padding: '3px 7px', fontSize: 12 }}
                 onClick={() => editorRef.current && triggerFindReferences(editorRef.current)}
-                title="查找光标处符号的所有引用 (Shift+F12)"
+                title={tx('查找光标处符号的所有引用 (Shift+F12)', 'Find all symbol references (Shift+F12)')}
               >
                 <GitFork size={13} />
-                引用
+                {tx('引用', 'Refs')}
               </button>
             </>
           )}
@@ -1270,7 +1480,7 @@ export function CodeViewer({
                 onClick={() => openNoteComposer(selection)}
               >
                 <PencilLine size={13} />
-                写笔记
+                {tx('写笔记', 'Note')}
               </button>
               <button
                 type="button"
@@ -1280,7 +1490,7 @@ export function CodeViewer({
                 onClick={() => onAnnotateSelection(selection)}
               >
                 <Sparkles size={13} />
-                {annotating ? '生成中...' : '生成行内注释'}
+                {annotating ? tx('生成中...', 'Generating...') : tx('生成行内注释', 'Inline Note')}
               </button>
               <button
                 type="button"
@@ -1289,31 +1499,33 @@ export function CodeViewer({
                 onClick={() => onAskSelection(selection)}
               >
                 <MessageSquarePlus size={13} />
-                右侧提问
+                {tx('右侧提问', 'Ask AI')}
               </button>
             </>
           )}
-          <span className="badge">{annotations.length} 条注释</span>
+          <span className="badge">
+            {tx(`${annotations.length} 条注释`, `${annotations.length} ${annotations.length === 1 ? 'note' : 'notes'}`)}
+          </span>
           {annotations.length > 0 && showAnnotations && !showingOverview && (
             <button
               type="button"
               className="btn"
               style={{ padding: '3px 7px', fontSize: 11.5 }}
               onClick={handleToggleCollapseAll}
-              title={allCollapsed ? '展开当前文件全部注释' : '收起当前文件全部注释'}
+              title={allCollapsed ? tx('展开当前文件全部注释', 'Expand all annotations') : tx('收起当前文件全部注释', 'Collapse all annotations')}
             >
               {allCollapsed ? <UnfoldVertical size={13} /> : <FoldVertical size={13} />}
-              {allCollapsed ? '全部展开' : '全部收起'}
+              {allCollapsed ? tx('全部展开', 'Expand All') : tx('全部收起', 'Collapse All')}
             </button>
           )}
           <button
             type="button"
             className="btn"
             onClick={() => setShowAnnotations((v) => !v)}
-            title="显示或隐藏行内虚拟注释 (Option+A)"
+            title={tx('显示或隐藏行内虚拟注释 (Option+A)', 'Show or hide inline virtual annotations (Option+A)')}
           >
             {showAnnotations ? <Eye size={14} /> : <EyeOff size={14} />}
-            {showAnnotations ? '隐藏注释' : '显示注释'}
+            {showAnnotations ? tx('隐藏注释', 'Hide Notes') : tx('显示注释', 'Show Notes')}
           </button>
         </div>
       </div>
@@ -1322,7 +1534,9 @@ export function CodeViewer({
         <div className="commit-view-banner">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <GitCommitHorizontal size={13} />
-            正在只读查看 Git 基线版本 <code>@{viewCommit}</code>（未修改本地工作区）
+            {tx('正在只读查看 Git 基线版本', 'Viewing read-only Git baseline')}{' '}
+            <code>@{viewCommit}</code>
+            {tx('（未修改本地工作区）', ' (workspace untouched)')}
           </span>
           {onClearViewCommit && (
             <button
@@ -1331,7 +1545,7 @@ export function CodeViewer({
               style={{ fontSize: 11, padding: '2px 8px' }}
               onClick={onClearViewCommit}
             >
-              切回当前工作区
+              {tx('切回当前工作区', 'Back to Workspace')}
             </button>
           )}
         </div>
@@ -1371,6 +1585,7 @@ export function CodeViewer({
                 automaticLayout: true,
                 wordWrap: 'off',
                 renderLineHighlight: 'all',
+                'semanticHighlighting.enabled': true,
               }}
             />
             {((explainExpanded && lockedSelection) || (pillVisible && selection)) && popoverAnchor && !popoverDismissed && (
@@ -1379,6 +1594,7 @@ export function CodeViewer({
                 selection={(explainExpanded && lockedSelection) ? lockedSelection : selection!}
                 anchor={popoverAnchor}
                 annotating={annotating}
+                harnessName={harnessName}
                 model={fastModel}
                 onModelChange={onFastModelChange}
                 customModels={customModels}
@@ -1405,19 +1621,22 @@ export function CodeViewer({
             <GlossLogo size={46} />
             <div>
               <div style={{ fontSize: 16, fontWeight: 650, color: 'var(--text)', marginBottom: 6 }}>
-                Gloss · 只读源码伴读视图
+                {tx('Gloss · 只读源码伴读视图', 'Gloss · Read-only Source Reader')}
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)', maxWidth: 420 }}>
-                在左侧打开任意源码文件，框选代码即可弹出伴读解释或行内虚拟注释，绝不修改目标仓库文件。
+                {tx(
+                  '在左侧打开任意源码文件，框选代码即可弹出伴读解释或行内虚拟注释，绝不修改目标仓库文件。',
+                  'Open any source file on the left and select code to explain or add virtual inline annotations without modifying the repo.'
+                )}
               </div>
             </div>
             <div className="shortcut-grid">
-              <span className="kbd-pill"><kbd>⌘</kbd> + 点击 跳转定义</span>
-              <span className="kbd-pill"><kbd>F12</kbd> 转到定义</span>
-              <span className="kbd-pill"><kbd>⇧ F12</kbd> 查找引用</span>
-              <span className="kbd-pill"><kbd>⌥ ←/→</kbd> 前进后退</span>
-              <span className="kbd-pill"><kbd>⌘ B</kbd> 切换左侧栏</span>
-              <span className="kbd-pill"><kbd>⌘ J</kbd> 切换右侧栏</span>
+              <span className="kbd-pill"><kbd>⌘</kbd> + {tx('点击 跳转定义', 'Click Definition')}</span>
+              <span className="kbd-pill"><kbd>F12</kbd> {tx('转到定义', 'Go to Definition')}</span>
+              <span className="kbd-pill"><kbd>⇧ F12</kbd> {tx('查找引用', 'Find References')}</span>
+              <span className="kbd-pill"><kbd>⌥ ←/→</kbd> {tx('前进后退', 'Back / Forward')}</span>
+              <span className="kbd-pill"><kbd>⌘ B</kbd> {tx('切换左侧栏', 'Toggle Left Pane')}</span>
+              <span className="kbd-pill"><kbd>⌘ J</kbd> {tx('切换右侧栏', 'Toggle Right Pane')}</span>
             </div>
           </div>
         )}

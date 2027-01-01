@@ -1,4 +1,4 @@
-import { BookmarkPlus, CheckCircle2, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
+import { BookmarkPlus, CheckCircle2, Cpu, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { CommitBadge, isStale } from './CommitBadge';
 import Markdown from 'react-markdown';
@@ -10,6 +10,7 @@ import {
   STABLE_MD_COMPONENTS,
   type SymbolAnchor,
 } from '../markdownLinks';
+import { useI18n } from '../i18n';
 import type { Annotation, OverlayLayer, QaMessage } from '../types';
 import type { CodeSelection } from './CodeViewer';
 import { ModelSelect } from './ModelSelect';
@@ -24,6 +25,8 @@ interface QaDrawerProps {
   activeFile: string | null;
   projectRootPath?: string | null;
   selection: CodeSelection | null;
+  harnessName?: string;
+  onOpenHarnessModal?: () => void;
   model: string;
   onModelChange: (model: string) => void;
   customModels: string[];
@@ -66,6 +69,8 @@ export function QaDrawer({
   activeFile,
   projectRootPath,
   selection,
+  harnessName = 'agy',
+  onOpenHarnessModal,
   model,
   onModelChange,
   customModels,
@@ -98,6 +103,7 @@ export function QaDrawer({
   onUpdateAnnotation,
   onDeleteAnnotation,
 }: QaDrawerProps) {
+  const { tx } = useI18n();
   const [question, setQuestion] = useState('');
   const [qaScope, setQaScope] = useState<'file' | 'all'>('all');
   const [pinnedQaId, setPinnedQaId] = useState<string | null>(null);
@@ -233,21 +239,21 @@ export function QaDrawer({
           className={`tab-btn ${activeTab === 'qa' ? 'active' : ''}`}
           onClick={() => onTabChange('qa')}
         >
-          问答 ({qaMessages.length})
+          {tx(`问答 (${qaMessages.length})`, `Q&A (${qaMessages.length})`)}
         </button>
         <button
           type="button"
           className={`tab-btn ${activeTab === 'notes' ? 'active' : ''}`}
           onClick={() => onTabChange('notes')}
         >
-          注释 ({fileAnnotations.length})
+          {tx(`注释 (${fileAnnotations.length})`, `Notes (${fileAnnotations.length})`)}
         </button>
         <button
           type="button"
           className={`tab-btn ${activeTab === 'diagrams' ? 'active' : ''}`}
           onClick={() => onTabChange('diagrams')}
         >
-          图表 ({diagramCount})
+          {tx(`图表 (${diagramCount})`, `Diagrams (${diagramCount})`)}
         </button>
       </div>
 
@@ -265,7 +271,7 @@ export function QaDrawer({
                   setQaScope('all');
                 }}
               >
-                全部 ({qaMessages.length})
+                {tx(`全部 (${qaMessages.length})`, `All (${qaMessages.length})`)}
               </button>
               <button
                 type="button"
@@ -276,7 +282,7 @@ export function QaDrawer({
                   setQaScope('file');
                 }}
               >
-                当前文件 ({activeFile ? fileQaMessages.length : 0})
+                {tx(`当前文件 (${activeFile ? fileQaMessages.length : 0})`, `This file (${activeFile ? fileQaMessages.length : 0})`)}
               </button>
             </div>
           )}
@@ -285,7 +291,12 @@ export function QaDrawer({
             <div className="question-resolve-bar">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                 <HelpCircle size={13} style={{ flexShrink: 0 }} />
-                <span>当前文件有 {activeFileQuestionCount} 个步骤标为「疑问」</span>
+                <span>
+                  {tx(
+                    `当前文件有 ${activeFileQuestionCount} 个步骤标为「疑问」`,
+                    `${activeFileQuestionCount} steps marked as question in this file`
+                  )}
+                </span>
               </span>
               <button
                 type="button"
@@ -294,7 +305,7 @@ export function QaDrawer({
                 onClick={onResolveActiveFileQuestions}
               >
                 <CheckCircle2 size={11} />
-                标为已读
+                {tx('标为已读', 'Mark done')}
               </button>
             </div>
           )}
@@ -313,7 +324,7 @@ export function QaDrawer({
                   }}
                 >
                   <Loader2 size={13} className="spin" />
-                  <span>{streamingStatus || 'agy 思考中...'}</span>
+                  <span>{streamingStatus || tx(`${harnessName} 思考中...`, `${harnessName} thinking...`)}</span>
                 </div>
                 {streamingText && (
                   <div className="markdown-body">
@@ -329,13 +340,18 @@ export function QaDrawer({
 
             {qaMessages.length === 0 && !asking && (
               <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 6 }}>
-                选中一段代码或直接提问，<code>agy</code> 会带着当前文件与选区上下文回答，并可一键沉淀为行内虚拟注释。
+                {tx('选中一段代码或直接提问，', 'Select code or ask a question below. ')}
+                <code>{harnessName}</code>
+                {tx(
+                  ' 会带着当前文件与选区上下文回答，并可一键沉淀为行内虚拟注释。',
+                  ' answers with active file & selection context and lets you pin answers inline.'
+                )}
               </div>
             )}
 
             {qaMessages.length > 0 && visibleQaMessages.length === 0 && !asking && (
               <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8, display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
-                <span>当前文件暂无问答记录。</span>
+                <span>{tx('当前文件暂无问答记录。', 'No Q&A records for the current file.')}</span>
                 <button
                   type="button"
                   className="btn"
@@ -345,7 +361,7 @@ export function QaDrawer({
                     setQaScope('all');
                   }}
                 >
-                  查看全部 ({qaMessages.length})
+                  {tx(`查看全部 (${qaMessages.length})`, `Show all (${qaMessages.length})`)}
                 </button>
               </div>
             )}
@@ -366,7 +382,10 @@ export function QaDrawer({
                 </div>
                 {isStale(qa) && qa.baseCommit && (
                   <div className="qa-stale-note">
-                    当前版本相关代码已改动，点击文件链接将打开 @{qa.baseCommit.slice(0, 7)} 时的代码
+                    {tx(
+                      `当前版本相关代码已改动，点击文件链接将打开 @${qa.baseCommit.slice(0, 7)} 时的代码`,
+                      `Related code changed; file links will open snapshot @${qa.baseCommit.slice(0, 7)}`
+                    )}
                   </div>
                 )}
                 {qa.filePath && (
@@ -374,11 +393,12 @@ export function QaDrawer({
                     type="button"
                     className="md-file-link"
                     style={{ marginBottom: 6, display: 'inline-block' }}
-                    title="点击跳转到该代码位置"
+                    title={tx('点击跳转到该代码位置', 'Jump to this code location')}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => triggerFileJump(qa.filePath!, qa.startLine ?? 1, qa.id)}
                   >
-                    上下文：{qa.filePath}
+                    {tx('上下文：', 'Context: ')}
+                    {qa.filePath}
                     {qa.startLine ? `:${qa.startLine}-${qa.endLine ?? qa.startLine}` : ''}
                   </button>
                 )}
@@ -409,7 +429,7 @@ export function QaDrawer({
                       onClick={() => onPromoteQaToAnnotation(qa)}
                     >
                       <BookmarkPlus size={12} />
-                      转为行内注释
+                      {tx('转为行内注释', 'Pin as Annotation')}
                     </button>
                   </div>
                 )}
@@ -430,24 +450,41 @@ export function QaDrawer({
                 }}
               >
                 {selection
-                  ? `绑定选区：${selection.filePath}:${selection.startLine}-${selection.endLine}`
+                  ? tx(
+                      `绑定选区：${selection.filePath}:${selection.startLine}-${selection.endLine}`,
+                      `Selection: ${selection.filePath}:${selection.startLine}-${selection.endLine}`
+                    )
                   : activeFile
-                  ? `当前文件：${activeFile}`
-                  : '未绑定文件'}
+                  ? tx(`当前文件：${activeFile}`, `File: ${activeFile}`)
+                  : tx('未绑定文件', 'No file selected')}
               </span>
-              <ModelSelect
-                style={{ fontSize: 11, padding: '3px 6px' }}
-                value={model}
-                onChange={onModelChange}
-                customModels={customModels}
-                onAddCustomModel={onAddCustomModel}
-              />
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                {onOpenHarnessModal && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11, padding: '3px 7px' }}
+                    onClick={onOpenHarnessModal}
+                    title={tx('切换或配置接手当前项目的 AI Harness', 'Switch or configure AI Harness')}
+                  >
+                    <Cpu size={11} />
+                    {harnessName}
+                  </button>
+                )}
+                <ModelSelect
+                  style={{ fontSize: 11, padding: '3px 6px' }}
+                  value={model}
+                  onChange={onModelChange}
+                  customModels={customModels}
+                  onAddCustomModel={onAddCustomModel}
+                />
+              </div>
             </div>
 
             <textarea
               ref={textareaRef}
               className="textarea"
-              placeholder="针对当前代码提问... (Cmd/Ctrl + Enter 发送)"
+              placeholder={tx('针对当前代码提问... (Cmd/Ctrl + Enter 发送)', 'Ask about this code... (Cmd/Ctrl + Enter to send)')}
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               onKeyDown={(e) => {
@@ -462,12 +499,12 @@ export function QaDrawer({
               {asking ? (
                 <button type="button" className="btn" onClick={onCancelAsk}>
                   <Square size={13} />
-                  停止
+                  {tx('停止', 'Stop')}
                 </button>
               ) : (
                 <button type="submit" className="btn btn-primary" disabled={!question.trim()}>
                   <Send size={13} />
-                  提问 (agy)
+                  {tx(`提问 (${harnessName})`, `Ask (${harnessName})`)}
                 </button>
               )}
             </div>
@@ -478,29 +515,32 @@ export function QaDrawer({
           <div className="overlay-box">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, fontWeight: 600 }}>
-                <Layers size={13} color="#a78bfa" />
-                只读伴读叠加层 ({overlays.filter((o) => o.enabled).length}/{overlays.length})
+                <Layers size={13} color="var(--accent-indigo)" />
+                {tx(
+                  `只读伴读叠加层 (${overlays.filter((o) => o.enabled).length}/${overlays.length})`,
+                  `Read-only Overlays (${overlays.filter((o) => o.enabled).length}/${overlays.length})`
+                )}
               </span>
               <div style={{ display: 'flex', gap: 4 }}>
                 <button
                   type="button"
                   className="btn"
                   style={{ fontSize: 11, padding: '2px 7px' }}
-                  title="把当前笔记导出为绑定 Git commit 的 .overlay.json 伴读包"
+                  title={tx('把当前笔记导出为绑定 Git commit 的 .overlay.json 伴读包', 'Export current notes as a commit-scoped .overlay.json bundle')}
                   onClick={() => onExportOverlay()}
                 >
                   <Download size={11} />
-                  导出包
+                  {tx('导出包', 'Export')}
                 </button>
                 <button
                   type="button"
                   className="btn"
                   style={{ fontSize: 11, padding: '2px 7px' }}
-                  title="导入 .overlay.json 只读伴读层，叠在当前源码上"
+                  title={tx('导入 .overlay.json 只读伴读层，叠在当前源码上', 'Import a read-only .overlay.json annotation layer')}
                   onClick={() => overlayFileInputRef.current?.click()}
                 >
                   <Upload size={11} />
-                  导入层
+                  {tx('导入层', 'Import')}
                 </button>
                 <input
                   ref={overlayFileInputRef}
@@ -539,7 +579,7 @@ export function QaDrawer({
                       style={{ fontSize: 11, padding: '2px 8px' }}
                       onClick={() => onExportOverlay({ commit: upstreamCommit })}
                     >
-                      改用远端基线 @{upstreamCommit} 导出
+                      {tx(`改用远端基线 @${upstreamCommit} 导出`, `Export using upstream @${upstreamCommit}`)}
                     </button>
                   )}
                   <button
@@ -548,7 +588,7 @@ export function QaDrawer({
                     style={{ fontSize: 11, padding: '2px 8px' }}
                     onClick={() => onExportOverlay({ force: true })}
                   >
-                    仍按本地导出
+                    {tx('仍按本地导出', 'Export local anyway')}
                   </button>
                   {onDismissExportWarning && (
                     <button
@@ -557,7 +597,7 @@ export function QaDrawer({
                       style={{ fontSize: 11, padding: '2px 6px' }}
                       onClick={onDismissExportWarning}
                     >
-                      取消
+                      {tx('取消', 'Cancel')}
                     </button>
                   )}
                 </div>
@@ -566,7 +606,10 @@ export function QaDrawer({
 
             {overlays.length === 0 ? (
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                可将笔记导出为绑定 Git 版本的 <code>.overlay.json</code>，或导入他人的伴读包叠在当前代码上查看。
+                {tx(
+                  '可将笔记导出为绑定 Git 版本的 .overlay.json，或导入他人的伴读包叠在当前代码上查看。',
+                  'Export notes to a Git-pinned .overlay.json file or import shared overlays to view non-destructively.'
+                )}
               </div>
             ) : (
               overlays.map((layer) => {
@@ -581,7 +624,7 @@ export function QaDrawer({
                       />
                       <span
                         style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}
-                        title={layer.remoteUrl ? `来源: ${layer.remoteUrl}` : undefined}
+                        title={layer.remoteUrl ? tx(`来源: ${layer.remoteUrl}`, `Remote: ${layer.remoteUrl}`) : undefined}
                       >
                         {layer.name}
                       </span>
@@ -595,7 +638,11 @@ export function QaDrawer({
                           type="button"
                           className={`btn ${viewingThisCommit ? 'btn-icon-active' : ''}`}
                           style={{ fontSize: 10.5, padding: '1px 6px', fontFamily: 'var(--font-mono)' }}
-                          title={viewingThisCommit ? '点击切回当前工作区' : `以只读 Git 版本 @${layer.baseCommit} 查看当前文件`}
+                          title={
+                            viewingThisCommit
+                              ? tx('点击切回当前工作区', 'Switch back to working tree')
+                              : tx(`以只读 Git 版本 @${layer.baseCommit} 查看当前文件`, `Inspect file at @${layer.baseCommit}`)
+                          }
                           onClick={() => onViewAtCommit(viewingThisCommit ? null : layer.baseCommit)}
                         >
                           <GitCommitHorizontal size={11} />
@@ -605,7 +652,7 @@ export function QaDrawer({
                       <button
                         type="button"
                         className="btn-ghost"
-                        title="移除此叠加层"
+                        title={tx('移除此叠加层', 'Remove overlay')}
                         onClick={() => onDeleteOverlay(layer.id)}
                       >
                         <Trash2 size={12} color="var(--red)" />
@@ -619,18 +666,21 @@ export function QaDrawer({
 
           {fileAnnotations.length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>
-              当前文件暂无虚拟注释。框选代码 → 写笔记，或生成行内注释即可添加。
+              {tx(
+                '当前文件暂无虚拟注释。框选代码 → 写笔记，或生成行内注释即可添加。',
+                'No virtual annotations on this file yet. Select code to add a note or generate inline AI notes.'
+              )}
             </div>
           ) : (
             fileAnnotations.map((ann) => {
               const isEditing = editingId === ann.id;
               const isOverlay = !!ann.readonly || !!ann.layerId;
               const badgeLabel = isOverlay
-                ? `层: ${ann.layerName ?? 'Overlay'}`
+                ? `${tx('层:', 'Layer:')} ${ann.layerName ?? 'Overlay'}`
                 : ann.sourceType === 'from_qa'
                 ? 'Q&A'
                 : ann.sourceType === 'user_note'
-                ? '笔记'
+                ? tx('笔记', 'Note')
                 : 'AI';
               const badgeStyle = isOverlay
                 ? { background: 'var(--accent-soft)', color: 'var(--accent-indigo)' }
@@ -687,7 +737,7 @@ export function QaDrawer({
                         <button
                           type="button"
                           className="btn-ghost"
-                          title="编辑注释"
+                          title={tx('编辑注释', 'Edit annotation')}
                           onClick={(e) => {
                             e.stopPropagation();
                             startEdit(ann);
@@ -700,7 +750,7 @@ export function QaDrawer({
                         <button
                           type="button"
                           className="btn-ghost"
-                          title="删除注释"
+                          title={tx('删除注释', 'Delete annotation')}
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteAnnotation(ann.id);
@@ -755,7 +805,7 @@ export function QaDrawer({
                           onClick={cancelEdit}
                           disabled={savingEdit}
                         >
-                          取消
+                          {tx('取消', 'Cancel')}
                         </button>
                         <button
                           type="button"
@@ -764,7 +814,7 @@ export function QaDrawer({
                           onClick={() => void saveEdit(ann)}
                           disabled={savingEdit || !editBody.trim()}
                         >
-                          {savingEdit ? '保存中...' : '保存'}
+                          {savingEdit ? tx('保存中...', 'Saving...') : tx('保存', 'Save')}
                         </button>
                       </div>
                     </div>

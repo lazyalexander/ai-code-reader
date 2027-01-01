@@ -5,6 +5,7 @@ dist/
 server/bundle/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/binaries/
 *.db
 *.db-wal
 *.db-shm

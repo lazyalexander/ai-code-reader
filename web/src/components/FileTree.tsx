@@ -1,6 +1,7 @@
 import { ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import { rollupDir, type FileBadge, type FileReadState } from '../readingStatus';
 import type { TreeEntry } from '../types';
 
@@ -11,15 +12,15 @@ interface FileTreeProps {
   onSelectFile: (filePath: string) => void;
 }
 
-const STATE_LABELS: Record<FileReadState, string> = {
-  done: '已完成阅读',
-  reading: '阅读中',
-  question: '有疑问待解决',
-  visited: '已浏览',
-  unread: '未读',
-};
-
 export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: FileTreeProps) {
+  const { tx } = useI18n();
+  const stateLabels: Record<FileReadState, string> = {
+    done: tx('已完成阅读', 'Done reading'),
+    reading: tx('阅读中', 'Reading'),
+    question: tx('有疑问待解决', 'Has open question'),
+    visited: tx('已浏览', 'Visited'),
+    unread: tx('未读', 'Unread'),
+  };
   const [rootEntries, setRootEntries] = useState<TreeEntry[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [childrenMap, setChildrenMap] = useState<Record<string, TreeEntry[]>>({});
@@ -104,7 +105,7 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
             {!isDir && badge && badge.state !== 'unread' && (
               <span
                 className={`tree-dot ${badge.state}`}
-                title={STATE_LABELS[badge.state]}
+                title={stateLabels[badge.state]}
               />
             )}
             <span
@@ -123,8 +124,11 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
                 className={`tree-badge ${badge.staleCount > 0 ? 'warn' : ''}`}
                 title={
                   badge.staleCount > 0
-                    ? `${badge.annotationCount} 条注释（${badge.staleCount} 条需核对）`
-                    : `${badge.annotationCount} 条注释`
+                    ? tx(
+                        `${badge.annotationCount} 条注释（${badge.staleCount} 条需核对）`,
+                        `${badge.annotationCount} annotations (${badge.staleCount} need review)`
+                      )
+                    : tx(`${badge.annotationCount} 条注释`, `${badge.annotationCount} annotations`)
                 }
               >
                 {badge.annotationCount}
@@ -135,8 +139,14 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
                 className={`tree-badge ${rollup.staleCount > 0 ? 'warn' : ''}`}
                 title={
                   rollup.staleCount > 0
-                    ? `目录下共 ${rollup.annotationCount} 条注释（${rollup.staleCount} 条需核对）`
-                    : `目录下共 ${rollup.annotationCount} 条注释`
+                    ? tx(
+                        `目录下共 ${rollup.annotationCount} 条注释（${rollup.staleCount} 条需核对）`,
+                        `${rollup.annotationCount} annotations in folder (${rollup.staleCount} need review)`
+                      )
+                    : tx(
+                        `目录下共 ${rollup.annotationCount} 条注释`,
+                        `${rollup.annotationCount} annotations in folder`
+                      )
                 }
               >
                 {rollup.annotationCount}
@@ -145,7 +155,10 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
             {isDir && rollup && rollup.total > 0 && (
               <span
                 className={`tree-rollup ${rollup.done === rollup.total ? 'done' : ''}`}
-                title={`阅读进度：已完成 ${rollup.done} / ${rollup.total}`}
+                title={tx(
+                  `阅读进度：已完成 ${rollup.done} / ${rollup.total}`,
+                  `Progress: ${rollup.done} / ${rollup.total} done`
+                )}
               >
                 {rollup.done}/{rollup.total}
               </span>
@@ -163,7 +176,7 @@ export function FileTree({ projectId, activeFile, fileBadges, onSelectFile }: Fi
                     paddingBottom: 3,
                   }}
                 >
-                  加载中...
+                  {tx('加载中...', 'Loading...')}
                 </div>
               )}
               {childrenMap[entry.path] && renderNodes(childrenMap[entry.path], depth + 1)}

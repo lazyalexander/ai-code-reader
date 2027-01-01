@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext } from 'react';
 import { isMarkdownBlockCode } from './helpers';
+import { useI18n } from './i18n';
 
 export interface SymbolAnchor {
   filePath: string;
@@ -153,6 +154,7 @@ function InlineMarkdownLink({
   href?: string;
   children?: ReactNode;
 }) {
+  const { tx } = useI18n();
   const { qaId, rootPath, onJumpFile } = useContext(MarkdownJumpContext);
   const parsed = href ? parseFileUrl(href, rootPath) : null;
   if (parsed) {
@@ -161,7 +163,10 @@ function InlineMarkdownLink({
         <button
           type="button"
           className="md-file-link"
-          title={`跳转到 ${parsed.filePath}${parsed.line ? `:${parsed.line}` : ''}`}
+          title={tx(
+            `跳转到 ${parsed.filePath}${parsed.line ? `:${parsed.line}` : ''}`,
+            `Jump to ${parsed.filePath}${parsed.line ? `:${parsed.line}` : ''}`
+          )}
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             e.preventDefault();
@@ -194,6 +199,7 @@ function InlineMarkdownCode({
   children?: ReactNode;
   node?: { position?: { start?: { line?: number }; end?: { line?: number } } };
 }) {
+  const { tx } = useI18n();
   const { qaId, anchors, onJumpFile, onJumpSymbol } = useContext(MarkdownJumpContext);
   const insideLink = useContext(InsideLinkContext);
   const rawText = String(children ?? '');
@@ -207,7 +213,10 @@ function InlineMarkdownCode({
         <button
           type="button"
           className="md-file-link"
-          title={`跳转到 ${fileRef.filePath}${fileRef.line ? `:${fileRef.line}` : ''}`}
+          title={tx(
+            `跳转到 ${fileRef.filePath}${fileRef.line ? `:${fileRef.line}` : ''}`,
+            `Jump to ${fileRef.filePath}${fileRef.line ? `:${fileRef.line}` : ''}`
+          )}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => onJumpFile(fileRef.filePath, fileRef.line, qaId)}
         >
@@ -220,7 +229,7 @@ function InlineMarkdownCode({
         <button
           type="button"
           className="md-symbol-link"
-          title={`点击查找 ${text} 定义`}
+          title={tx(`点击查找 ${text} 定义`, `Find definition for ${text}`)}
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             e.preventDefault();

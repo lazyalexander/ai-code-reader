@@ -12,8 +12,11 @@ import type {
   FileGuideItem,
   GitHeadInfo,
   GuideMode,
+  HarnessConfig,
+  HarnessStatus,
   LspLocation,
   LspSymbolNode,
+  McpBridgeInfo,
   OverlayLayer,
   PlanStep,
   Project,
@@ -74,6 +77,14 @@ export const api = {
     });
   },
 
+  getHarnesses(): Promise<{
+    defaultHarnessId: string;
+    harnesses: HarnessStatus[];
+    mcpBridge: McpBridgeInfo;
+  }> {
+    return requestJson('/api/harnesses');
+  },
+
   getWorkspaceRepos(): Promise<{ workspaceRoots: string[]; repos: WorkspaceRepo[] }> {
     return requestJson('/api/workspace-repos');
   },
@@ -84,7 +95,7 @@ export const api = {
 
   updateProjectSettings(
     projectId: string,
-    patch: { attachmentMode: AttachmentMode; addGitExclude?: boolean }
+    patch: { attachmentMode?: AttachmentMode; addGitExclude?: boolean; harnessId?: string | null }
   ): Promise<{ project: Project; attachmentMode: AttachmentMode; attachmentDir: string }> {
     return requestJson(`/api/projects/${projectId}/settings`, {
       method: 'PATCH',
@@ -289,6 +300,7 @@ export const api = {
       action: 'plan' | 'annotate' | 'qa';
       prompt: string;
       model?: string;
+      locale?: 'zh' | 'en';
       continueSession?: boolean;
       contextOverride?: {
         activeFile?: string | null;
@@ -313,6 +325,7 @@ export const api = {
       preset: ExplainPreset;
       question?: string;
       model?: string;
+      locale?: 'zh' | 'en';
       noCache?: boolean;
       history?: Array<{ q: string; a: string }>;
     },
@@ -364,11 +377,12 @@ export const api = {
     guideId: string,
     model: string | undefined,
     onEvent: (ev: AgyStreamEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    locale?: 'zh' | 'en'
   ): Promise<void> {
     return readSsePost<AgyStreamEvent>(
       `/api/file-guides/${guideId}/enrich`,
-      { model },
+      { model, locale },
       onEvent,
       signal
     );
@@ -381,6 +395,7 @@ export const api = {
       mode: GuideMode;
       scopePrefix?: string;
       model?: string;
+      locale?: 'zh' | 'en';
     },
     onEvent: (ev: AgyStreamEvent) => void,
     signal?: AbortSignal
@@ -458,6 +473,7 @@ export const api = {
       kind: Exclude<DiagramKind, 'dep_graph'>;
       scopePrefix?: string;
       model?: string;
+      locale?: 'zh' | 'en';
     },
     onEvent: (ev: AgyStreamEvent) => void,
     signal?: AbortSignal

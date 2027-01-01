@@ -1,13 +1,16 @@
+import type { Locale } from './i18n';
+
 export interface ModelOption {
   id: string;
   label: string;
+  labelEn?: string;
 }
 
 export const MODEL_OPTIONS: ModelOption[] = [
-  { id: 'gemini-4-hydrogen-low', label: 'Gemini Hydrogen (Low · 快)' },
+  { id: 'gemini-4-hydrogen-low', label: 'Gemini Hydrogen (Low · 快)', labelEn: 'Gemini Hydrogen (Low · Fast)' },
   { id: 'gemini-4-hydrogen-medium', label: 'Gemini Hydrogen (Medium)' },
   { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
-  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High · 强推理)' },
+  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High · 强推理)', labelEn: 'Gemini Neon (High · Deep)' },
   { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
 ];
 
@@ -78,14 +81,18 @@ export function addCustomModel(modelId: string): string[] {
   return next;
 }
 
-export function mergeModelOptions(customIds: string[]): ModelOption[] {
-  const seen = new Set(MODEL_OPTIONS.map((m) => m.id));
+export function mergeModelOptions(customIds: string[], locale: Locale = 'zh'): ModelOption[] {
+  const base = MODEL_OPTIONS.map((m) => ({
+    ...m,
+    label: locale === 'en' ? m.labelEn ?? m.label : m.label,
+  }));
+  const seen = new Set(base.map((m) => m.id));
   const extras: ModelOption[] = [];
   for (const id of customIds) {
     if (!seen.has(id)) {
       seen.add(id);
-      extras.push({ id, label: `${id} (自定义)` });
+      extras.push({ id, label: locale === 'en' ? `${id} (custom)` : `${id} (自定义)` });
     }
   }
-  return [...MODEL_OPTIONS, ...extras];
+  return [...base, ...extras];
 }

@@ -10,9 +10,13 @@ import {
   loadWindowSessionState,
   matchMermaidNodeLink,
   parseWindowUrlSearch,
+  resolveInitialProjectId,
   saveWindowSessionState,
 } from './helpers';
-import type { Annotation, DiagramNodeLink, OverlayLayer } from './types';
+import type { Annotation, DiagramNodeLink, LspSymbolNode, OverlayLayer } from './types';
+import { loadSavedLocale, saveLocale, tr } from './i18n';
+import { mergeModelOptions } from './models';
+import { collectSemanticTokens, encodeSemanticTokens } from './semanticTokens';
 
 describe('web pure helpers', () => {
   it('isEditableTarget blocks INPUT/SELECT/TEXTAREA/contentEditable while allowing Monaco inputarea', () => {
@@ -165,5 +169,99 @@ describe('web pure helpers', () => {
     assert.equal(loaded.activeProjectId, 'proj-vllm');
     assert.equal(loaded.byProject['proj-vllm']?.activeFile, 'vllm/v1/engine/async_llm.py');
     assert.equal(loaded.byProject['proj-vllm']?.focusLine, 18);
+
+    // Clean launch (no URL query, empty sessionStorage) must NOT auto-open last project
+    assert.equal(
+      resolveInitialProjectId(['proj-a', 'proj-b'], {}, { byProject: {} }),
+      undefined
+    );
+    assert.equal(
+      resolveInitialProjectId(['proj-a', 'proj-b'], { projectId: 'proj-b' }, { byProject: {} }),
+      'proj-b'
+    );
+    assert.equal(
+      resolveInitialProjectId(['proj-a', 'proj-b'], {}, { activeProjectId: 'proj-a', byProject: {} }),
+      'proj-a'
+    );
+  });
+
+  it('extracts cross-language semantic tokens for Rust, Python, and LSP symbols while masking comments/strings', () => {
+    const rustCode = [
+      '/// Doc comment mentioning AgentStatus',
+      'use crate::agent::types::AgentExecutionGuard;',
+      'const MAX_LEN: usize = 64;',
+      'fn spawn_agent(ctx: Context, label: &str) {',
+      '    println!("AgentExecutionGuard {}", ctx.id);',
+      '}',
+    ].join('\n');
+
+    const rustToks = collectSemanticTokens(rustCode, 'rust');
+    const rustSummary = rustToks.map((t) => {
+      const slice = rustCode.split('\n')[t.line].slice(t.startChar, t.startChar + t.length);
+      return `${slice}:${t.tokenType}`;
+    });
+    assert.ok(rustSummary.includes('crate:parameter'));
+    assert.ok(rustSummary.includes('agent:namespace'));
+    assert.ok(rustSummary.includes('types:namespace'));
+    assert.ok(rustSummary.includes('AgentExecutionGuard:type'));
+    assert.ok(rustSummary.includes('MAX_LEN:enumMember'));
+    assert.ok(rustSummary.includes('spawn_agent:function'));
+    assert.ok(rustSummary.includes('Context:type'));
+    assert.ok(rustSummary.includes('println!:macro'));
+    assert.ok(rustSummary.includes('ctx:parameter'));
+    assert.ok(rustSummary.includes('id:property'));
+    // Must not tokenize identifiers inside doc comment or string literal
+    assert.ok(!rustSummary.includes('AgentStatus:type'));
+    assert.equal(
+      rustSummary.filter((s) => s === 'AgentExecutionGuard:type').length,
+      1
+    );
+
+    const pyCode = [
+      'from vllm.v1.core import Scheduled',
+      'TYPE_CHECKING = False',
+      'def step(self, model_cfg):',
+      '    return model_cfg.run()',
+    ].join('\n');
+    const pyLsp: LspSymbolNode[] = [
+      { name: 'step', kind: 'function', line: 3, endLine: 4, column: 1, children: [] },
+    ];
+    const pyToks = collectSemanticTokens(pyCode, 'python', pyLsp);
+    const pySummary = pyToks.map((t) => {
+      const slice = pyCode.split('\n')[t.line].slice(t.startChar, t.startChar + t.length);
+      return `${slice}:${t.tokenType}`;
+    });
+    assert.ok(pySummary.includes('vllm:namespace'));
+    assert.ok(pySummary.includes('Scheduled:type'));
+    assert.ok(pySummary.includes('TYPE_CHECKING:enumMember'));
+    assert.ok(pySummary.includes('self:parameter'));
+    assert.ok(pySummary.includes('model_cfg:parameter'));
+    assert.ok(pySummary.includes('run:method'));
+
+    const encoded = encodeSemanticTokens(pyToks);
+    assert.equal(encoded.length % 5, 0);
+    assert.ok(encoded.length > 0);
+  });
+
+  it('bilingual locale helpers resolve zh/en labels and persist preferences safely', () => {
+    assert.equal(tr('zh', '打开仓库', 'Open Repo'), '打开仓库');
+    assert.equal(tr('en', '打开仓库', 'Open Repo'), 'Open Repo');
+
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+    assert.equal(loadSavedLocale(fakeStorage), 'zh');
+    saveLocale('en', fakeStorage);
+    assert.equal(loadSavedLocale(fakeStorage), 'en');
+    saveLocale('zh', fakeStorage);
+    assert.equal(loadSavedLocale(fakeStorage), 'zh');
+
+    const enModels = mergeModelOptions(['custom-llm'], 'en');
+    assert.ok(enModels.some((m) => m.label.includes('Fast')));
+    assert.ok(enModels.some((m) => m.label === 'custom-llm (custom)'));
   });
 });

@@ -15,6 +15,7 @@ import {
 import mermaid from 'mermaid';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { computeNextPinchZoom, matchMermaidNodeLink } from '../helpers';
+import { useI18n } from '../i18n';
 import type { Diagram, DiagramKind, DiagramNodeLink, FileGuide } from '../types';
 import { VersionBar } from './CommitBadge';
 
@@ -29,11 +30,15 @@ function configureMermaid(theme: 'dark' | 'light') {
         darkMode: false,
         background: '#f4f1ea',
         primaryColor: '#e6ecfa',
-        primaryTextColor: '#1e2028',
-        primaryBorderColor: '#2e6be6',
-        lineColor: '#666b7a',
+        primaryTextColor: '#0f1219',
+        primaryBorderColor: '#1854cc',
+        lineColor: '#4a5368',
         secondaryColor: '#fbf9f4',
+        secondaryTextColor: '#0f1219',
         tertiaryColor: '#eae4d7',
+        tertiaryTextColor: '#0f1219',
+        nodeTextColor: '#0f1219',
+        edgeLabelBackground: '#fbf9f4',
       },
     });
   } else {
@@ -46,11 +51,15 @@ function configureMermaid(theme: 'dark' | 'light') {
         darkMode: true,
         background: '#0f111a',
         primaryColor: '#1b2236',
-        primaryTextColor: '#e2e8f5',
-        primaryBorderColor: '#7aa2f7',
-        lineColor: '#7e89a6',
+        primaryTextColor: '#f2f6ff',
+        primaryBorderColor: '#8ab4ff',
+        lineColor: '#98a7c7',
         secondaryColor: '#151824',
+        secondaryTextColor: '#f2f6ff',
         tertiaryColor: '#191d2c',
+        tertiaryTextColor: '#f2f6ff',
+        nodeTextColor: '#f2f6ff',
+        edgeLabelBackground: '#151824',
       },
     });
   }
@@ -63,6 +72,7 @@ interface DiagramPanelProps {
   fileGuides: FileGuide[];
   activeFile: string | null;
   theme?: 'dark' | 'light';
+  harnessName?: string;
   generating: boolean;
   genStatus: string | null;
   onCreateDepGraph: (opts: { guideId?: string; entryFile?: string }) => void;
@@ -229,7 +239,7 @@ function MermaidCanvas({
         });
       } catch (err) {
         if (!cancelled) {
-          setRenderError((err as Error).message || 'Mermaid 语法渲染失败');
+          setRenderError((err as Error).message || 'Mermaid render failed');
         }
       }
     };
@@ -321,10 +331,11 @@ function MermaidCanvas({
     };
   }, [isPanning]);
 
+  const { tx } = useI18n();
   if (renderError) {
     return (
       <div style={{ padding: 10, color: 'var(--red)', fontSize: 12 }}>
-        <div style={{ fontWeight: 600, marginBottom: 4 }}>Mermaid 渲染错误</div>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>{tx('Mermaid 渲染错误', 'Mermaid Render Error')}</div>
         <div style={{ marginBottom: 8 }}>{renderError}</div>
         <pre
           style={{
@@ -359,6 +370,7 @@ export function DiagramPanel({
   fileGuides,
   activeFile,
   theme = 'dark',
+  harnessName = 'agy',
   generating,
   genStatus,
   onCreateDepGraph,
@@ -367,6 +379,14 @@ export function DiagramPanel({
   onJumpToLink,
   onViewAtCommit,
 }: DiagramPanelProps) {
+  const { tx } = useI18n();
+  const kindLabels: Record<DiagramKind, string> = {
+    dep_graph: tx('依赖图', 'Dep Graph'),
+    sequence: tx('时序图', 'Sequence'),
+    flowchart: tx('流程图', 'Flowchart'),
+    state: tx('状态图', 'State'),
+    class: tx('类图', 'Class'),
+  };
   const [selectedId, setSelectedId] = useState('');
   const [topic, setTopic] = useState('');
   const [kind, setKind] = useState<Exclude<DiagramKind, 'dep_graph'>>('sequence');
@@ -555,7 +575,7 @@ export function DiagramPanel({
       '```mermaid',
       activeDiagram.mermaidCode,
       '```',
-      linksMd ? `\n## 源码锚点\n\n${linksMd}\n` : '',
+      linksMd ? `\n## ${tx('源码锚点', 'Source Anchors')}\n\n${linksMd}\n` : '',
     ].join('\n');
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -578,17 +598,20 @@ export function DiagramPanel({
               value={kind}
               onChange={(e) => setKind(e.target.value as Exclude<DiagramKind, 'dep_graph'>)}
             >
-              <option value="sequence">时序图 (Sequence)</option>
-              <option value="flowchart">流程图 (Flowchart)</option>
-              <option value="state">状态图 (State)</option>
-              <option value="class">类图 (Class)</option>
+              <option value="sequence">{tx('时序图 (Sequence)', 'Sequence Diagram')}</option>
+              <option value="flowchart">{tx('流程图 (Flowchart)', 'Flowchart')}</option>
+              <option value="state">{tx('状态图 (State)', 'State Diagram')}</option>
+              <option value="class">{tx('类图 (Class)', 'Class Diagram')}</option>
             </select>
             <button
               type="button"
               className="btn"
               style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }}
               disabled={generating}
-              title="基于当前文件路线或当前文件秒出确定性 AST 依赖图"
+              title={tx(
+                '基于当前文件路线或当前文件秒出确定性 AST 依赖图',
+                'Instantly generate deterministic AST dependency graph from current guide or file'
+              )}
               onClick={() =>
                 onCreateDepGraph(
                   fileGuides[0]
@@ -598,14 +621,17 @@ export function DiagramPanel({
               }
             >
               <GitBranch size={13} />
-              秒出 AST 依赖图
+              {tx('秒出 AST 依赖图', 'Instant AST Dep Graph')}
             </button>
           </div>
 
           <textarea
             className="textarea"
             style={{ minHeight: 46, fontSize: 12 }}
-            placeholder="输入语义图主题，如：一条请求从 LLM.generate 到 GPUModelRunner.execute_model 的调用时序"
+            placeholder={tx(
+              '输入语义图主题，如：一条请求从入口 Handler 到核心执行引擎的调用时序',
+              'Describe diagram topic, e.g. Sequence from entrypoint handler to core engine'
+            )}
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
           />
@@ -616,7 +642,9 @@ export function DiagramPanel({
             disabled={generating || !topic.trim()}
           >
             {generating ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            {generating ? genStatus || 'agy 绘制中...' : '生成语义图表 (agy + MCP)'}
+            {generating
+              ? genStatus || tx(`${harnessName} 绘制中...`, `${harnessName} generating...`)
+              : tx(`生成语义图表 (${harnessName} + MCP)`, `Generate Diagram (${harnessName} + MCP)`)}
           </button>
         </form>
       </div>
@@ -643,14 +671,14 @@ export function DiagramPanel({
               >
                 {diagrams.map((d) => (
                   <option key={d.id} value={d.id}>
-                    [{KIND_LABELS[d.kind]}] {d.title}
+                    [{kindLabels[d.kind]}] {d.title}
                   </option>
                 ))}
               </select>
               <button
                 type="button"
                 className="btn-ghost"
-                title="删除图表"
+                title={tx('删除图表', 'Delete diagram')}
                 onClick={() => onDeleteDiagram(activeDiagram.id)}
               >
                 <Trash2 size={13} color="var(--red)" />
@@ -687,7 +715,7 @@ export function DiagramPanel({
                 className="btn"
                 style={{ padding: '2px 6px', fontSize: 11 }}
                 onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
-                title="缩小"
+                title={tx('缩小', 'Zoom out')}
               >
                 <ZoomOut size={12} />
               </button>
@@ -696,7 +724,7 @@ export function DiagramPanel({
                 className="btn-ghost"
                 style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 38, padding: '2px 4px', fontFamily: 'var(--font-mono)' }}
                 onClick={() => setZoom(1)}
-                title="点击重置为 100% (1:1)"
+                title={tx('点击重置为 100% (1:1)', 'Reset to 100% (1:1)')}
               >
                 {Math.round(zoom * 100)}%
               </button>
@@ -705,7 +733,7 @@ export function DiagramPanel({
                 className="btn"
                 style={{ padding: '2px 6px', fontSize: 11 }}
                 onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
-                title="放大"
+                title={tx('放大', 'Zoom in')}
               >
                 <ZoomIn size={12} />
               </button>
@@ -715,30 +743,30 @@ export function DiagramPanel({
                 style={{ padding: '2px 6px', fontSize: 11 }}
                 onClick={handleFitSidebar}
                 disabled={!sidebarNaturalSize}
-                title="适应侧栏宽度"
+                title={tx('适应侧栏宽度', 'Fit panel width')}
               >
-                适应
+                {tx('适应', 'Fit')}
               </button>
               <button
                 type="button"
                 className="btn"
                 style={{ padding: '2px 6px', fontSize: 11 }}
                 onClick={() => setZoom(1)}
-                title="还原 1:1 原始清晰度"
+                title={tx('还原 1:1 原始清晰度', 'Reset to native 1:1 scale')}
               >
                 1:1
               </button>
-              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={openModal} title="放大并自由调整窗口大小">
+              <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={openModal} title={tx('放大并自由调整窗口大小', 'Expand resizable modal')}>
                 <Maximize2 size={12} />
-                放大
+                {tx('放大', 'Expand')}
               </button>
               <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={() => setShowCode((v) => !v)}>
                 <Code2 size={12} />
-                {showCode ? '看图' : '源码'}
+                {showCode ? tx('看图', 'View') : tx('源码', 'Code')}
               </button>
               <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={() => void handleCopy()}>
                 <Copy size={12} />
-                {copied ? '已复制' : '复制'}
+                {copied ? tx('已复制', 'Copied') : tx('复制', 'Copy')}
               </button>
               <button type="button" className="btn" style={{ padding: '2px 6px', fontSize: 11 }} onClick={handleExportMd}>
                 <Download size={12} />
@@ -794,7 +822,7 @@ export function DiagramPanel({
               }}
             >
               <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
-                点击图中节点或下方锚点跳转源码 ({linkEntries.length})：
+                {tx(`点击图中节点或下方锚点跳转源码 (${linkEntries.length})：`, `Click diagram nodes or anchors below to jump (${linkEntries.length}):`)}
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                 {linkEntries.map(([key, link]) => (
@@ -815,7 +843,9 @@ export function DiagramPanel({
         </>
       ) : (
         <div style={{ padding: 12, color: 'var(--text-muted)', fontSize: 12 }}>
-          还没有图表。可点击「秒出 AST 依赖图」立即可视化模块依赖，或输入主题让 <code>agy</code> 绘制时序图/状态图。
+          {tx('还没有图表。可点击「秒出 AST 依赖图」立即可视化模块依赖，或输入主题让 ', 'No diagrams yet. Click "Instant AST Dep Graph" above or let ')}
+          <code>{harnessName}</code>
+          {tx(' 绘制时序图/状态图。', ' generate a sequence or state diagram.')}
         </div>
       )}
 
@@ -862,10 +892,13 @@ export function DiagramPanel({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  [{KIND_LABELS[activeDiagram.kind]}] {activeDiagram.title}
+                  [{kindLabels[activeDiagram.kind]}] {activeDiagram.title}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  拖拽画布平移 · 双指捏合/⌘+滚轮缩放 · 拖拽边框调整窗口 · 点击节点跳转
+                  {tx(
+                    '拖拽画布平移 · 双指捏合/⌘+滚轮缩放 · 拖拽边框调整窗口 · 点击节点跳转',
+                    'Drag to pan · Pinch / ⌘+wheel to zoom · Drag edges to resize · Click nodes to jump'
+                  )}
                 </div>
               </div>
 
@@ -875,7 +908,7 @@ export function DiagramPanel({
                   className="btn"
                   style={{ padding: '3px 7px' }}
                   onClick={() => setModalZoom((z) => clamp(+(z - 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
-                  title="缩小"
+                  title={tx('缩小', 'Zoom out')}
                 >
                   <ZoomOut size={13} />
                 </button>
@@ -887,14 +920,14 @@ export function DiagramPanel({
                   step={5}
                   value={Math.round(modalZoom * 100)}
                   onChange={(e) => setModalZoom(clamp(Number(e.target.value) / 100, MIN_ZOOM, MAX_ZOOM))}
-                  title="拖动调整缩放比例 (20% - 500%)"
+                  title={tx('拖动调整缩放比例 (20% - 500%)', 'Adjust zoom (20% - 500%)')}
                 />
                 <button
                   type="button"
                   className="btn-ghost"
                   style={{ fontSize: 11.5, color: 'var(--text)', minWidth: 44, fontFamily: 'var(--font-mono)' }}
                   onClick={() => setModalZoom(1)}
-                  title="点击重置为 100% (1:1)"
+                  title={tx('点击重置为 100% (1:1)', 'Reset to 100% (1:1)')}
                 >
                   {Math.round(modalZoom * 100)}%
                 </button>
@@ -903,7 +936,7 @@ export function DiagramPanel({
                   className="btn"
                   style={{ padding: '3px 7px' }}
                   onClick={() => setModalZoom((z) => clamp(+(z + 0.15).toFixed(2), MIN_ZOOM, MAX_ZOOM))}
-                  title="放大"
+                  title={tx('放大', 'Zoom in')}
                 >
                   <ZoomIn size={13} />
                 </button>
@@ -913,16 +946,16 @@ export function DiagramPanel({
                   style={{ padding: '3px 8px', fontSize: 11.5 }}
                   onClick={handleFitModal}
                   disabled={!naturalSize && !sidebarNaturalSize}
-                  title="适应当前窗口宽度"
+                  title={tx('适应当前窗口宽度', 'Fit window width')}
                 >
-                  适应窗口
+                  {tx('适应窗口', 'Fit Window')}
                 </button>
                 <button
                   type="button"
                   className="btn"
                   style={{ padding: '3px 8px', fontSize: 11.5 }}
                   onClick={() => setModalZoom(1)}
-                  title="还原 1:1 原始矢量尺寸"
+                  title={tx('还原 1:1 原始矢量尺寸', 'Reset to native 1:1 vector size')}
                 >
                   1:1
                 </button>
@@ -931,12 +964,12 @@ export function DiagramPanel({
                   className="btn"
                   style={{ padding: '3px 8px', fontSize: 11.5 }}
                   onClick={() => setModalMaximized((v) => !v)}
-                  title={modalMaximized ? '还原窗口尺寸' : '铺满全屏'}
+                  title={modalMaximized ? tx('还原窗口尺寸', 'Restore window size') : tx('铺满全屏', 'Maximize')}
                 >
                   {modalMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                  {modalMaximized ? '还原窗口尺寸' : '铺满全屏'}
+                  {modalMaximized ? tx('还原窗口尺寸', 'Restore') : tx('铺满全屏', 'Maximize')}
                 </button>
-                <button type="button" className="btn-ghost" onClick={() => setFullscreen(false)} title="关闭 (Esc)">
+                <button type="button" className="btn-ghost" onClick={() => setFullscreen(false)} title={tx('关闭 (Esc)', 'Close (Esc)')}>
                   <X size={16} />
                 </button>
               </div>
@@ -965,7 +998,7 @@ export function DiagramPanel({
                 <div className="diagram-resize-w" onMouseDown={(e) => startModalDrag('w', e)} />
                 <div
                   className="diagram-resize-se"
-                  title="拖拽调整窗口大小"
+                  title={tx('拖拽调整窗口大小', 'Drag to resize')}
                   onMouseDown={(e) => startModalDrag('se', e)}
                 />
               </>

@@ -1,4 +1,5 @@
 import { Clock, Trash2, X } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { ReadingTrailEntry, TrailSource } from '../types';
 
 interface TrailPopoverProps {
@@ -8,32 +9,33 @@ interface TrailPopoverProps {
   onClose: () => void;
 }
 
-const SOURCE_LABELS: Record<TrailSource, string> = {
-  file_tree: '文件',
-  definition: '定义',
-  reference: '引用',
-  guide: '路线',
-  plan: '序列',
-  outline: '大纲',
-  diagram: '图表',
-  search: '搜索',
-};
-
 export function TrailPopover({ entries, onJump, onClear, onClose }: TrailPopoverProps) {
+  const { tx } = useI18n();
+  const sourceLabels: Record<TrailSource, string> = {
+    file_tree: tx('文件', 'File'),
+    definition: tx('定义', 'Def'),
+    reference: tx('引用', 'Ref'),
+    guide: tx('路线', 'Guide'),
+    plan: tx('序列', 'Plan'),
+    outline: tx('大纲', 'Outline'),
+    diagram: tx('图表', 'Diagram'),
+    search: tx('搜索', 'Search'),
+  };
+
   return (
     <div className="trail-popover" onMouseDown={(e) => e.stopPropagation()}>
       <div className="trail-popover-header">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600, fontSize: 12 }}>
           <Clock size={13} color="var(--accent)" />
-          阅读轨迹 ({entries.length})
+          {tx(`阅读轨迹 (${entries.length})`, `Reading Trail (${entries.length})`)}
         </span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           {entries.length > 0 && (
-            <button type="button" className="btn-ghost" title="清空轨迹" onClick={onClear}>
+            <button type="button" className="btn-ghost" title={tx('清空轨迹', 'Clear trail')} onClick={onClear}>
               <Trash2 size={13} color="var(--text-muted)" />
             </button>
           )}
-          <button type="button" className="btn-ghost" title="关闭" onClick={onClose}>
+          <button type="button" className="btn-ghost" title={tx('关闭', 'Close')} onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -42,7 +44,10 @@ export function TrailPopover({ entries, onJump, onClear, onClose }: TrailPopover
       <div className="trail-popover-body">
         {entries.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 8 }}>
-            暂无阅读足迹。打开文件、跳转定义或点击图表节点都会自动记录在这里。
+            {tx(
+              '暂无阅读足迹。打开文件、跳转定义或点击图表节点都会自动记录在这里。',
+              'No reading trail yet. Opening files, jumping to definitions, or clicking diagram nodes records your path here.'
+            )}
           </div>
         ) : (
           entries.map((entry) => (
@@ -58,7 +63,7 @@ export function TrailPopover({ entries, onJump, onClear, onClose }: TrailPopover
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
                 <span className="badge" style={{ padding: '1px 5px', fontSize: 10 }}>
-                  {SOURCE_LABELS[entry.source] ?? entry.source}
+                  {sourceLabels[entry.source] ?? entry.source}
                 </span>
                 <span
                   style={{
