@@ -52,6 +52,10 @@ function writeNodeMockBinary(dir: string, nameBase: string, jsFilePath: string):
   return shPath;
 }
 
+function removeTempDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
+}
+
 describe('fsReader security & validation', () => {
   it('blocks path traversal and symlink escape outside project root', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-root-'));
@@ -88,8 +92,8 @@ describe('fsReader security & validation', () => {
       const missing = validateRange(tmpRoot, 'nope.py', 1, 1);
       assert.equal(missing.ok, false);
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(outsideDir, { recursive: true, force: true });
+      removeTempDir(tmpRoot);
+      removeTempDir(outsideDir);
     }
   });
 
@@ -110,7 +114,7 @@ describe('fsReader security & validation', () => {
       assert.ok(!files.some((f) => f.includes('node_modules')));
       assert.ok(!files.some((f) => f.includes('.git')));
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      removeTempDir(tmpRoot);
     }
   });
 });
@@ -200,9 +204,10 @@ describe('pyAnalyzer ordering & Mermaid dep graph', () => {
 describe('ReaderDatabase.updateAnnotationContent', () => {
   it('updates title and content while preserving anchor hash and snippet', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-db-'));
+    let db: ReaderDatabase | null = null;
     try {
       const dbPath = path.join(tmpDir, 'study.db');
-      const db = new ReaderDatabase(dbPath);
+      db = new ReaderDatabase(dbPath);
       const project = db.upsertProject(tmpDir, 'demo');
       const ann = db.upsertAnnotation({
         projectId: project.id,
@@ -227,7 +232,8 @@ describe('ReaderDatabase.updateAnnotationContent', () => {
       assert.equal(updated.sourceType, 'user_note');
       assert.equal(db.updateAnnotationContent('non-existent', { title: 'X' }), null);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      db?.close();
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -277,7 +283,7 @@ describe('symbolResolver', () => {
       assert.equal(res.locations[0].filePath, 'pkg/core_client.py');
       assert.equal(res.locations[0].startLine, 2);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -312,14 +318,15 @@ describe('readFileAtCommit & overlayLayers', () => {
       assert.equal(gitInfo.headPublished, false);
       assert.throws(() => readFileAtCommit(tmpDir, 'HEAD;rm', 'demo.py'), /Invalid git commit/);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
   it('persists, toggles, and deletes read-only overlay layers', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-ov-'));
+    let db: ReaderDatabase | null = null;
     try {
-      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
       const project = db.upsertProject(tmpDir, 'demo');
       const layer = db.upsertOverlayLayer({
         projectId: project.id,
@@ -353,7 +360,8 @@ describe('readFileAtCommit & overlayLayers', () => {
       assert.equal(del.deleted, true);
       assert.equal(db.listOverlayLayers(project.id).length, 0);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      db?.close();
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -382,14 +390,16 @@ describe('githubReader & cache', () => {
 
   it('caches GitHub file and tree payloads in SQLite', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codereader-gh-'));
+    let db: ReaderDatabase | null = null;
     try {
-      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
       db.setCachedGitHubFile('o/r@abc:a.py', 'print(1)');
       assert.equal(db.getCachedGitHubFile('o/r@abc:a.py'), 'print(1)');
       db.setCachedGitHubTree('o/r@abc', ['a.py', 'b.py']);
       assert.deepEqual(db.getCachedGitHubTree('o/r@abc'), ['a.py', 'b.py']);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      db?.close();
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -440,7 +450,7 @@ describe('commit scoping & staleness', () => {
       assert.equal(diagram.baseCommit, 'aaaa111');
       db.close();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -486,7 +496,7 @@ describe('commit scoping & staleness', () => {
       assert.equal(computeVersionInfo('deadbee', c2, ['a.py'], () => null).status, 'stale');
       assert.equal(gitChangedFiles(tmpDir, 'deadbee', c2), null);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -555,7 +565,7 @@ describe('bug reproduction suite (server)', () => {
       assert.equal(db.getReaderContext(projA.id)?.activeStepId, null);
       db.close();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -575,7 +585,7 @@ describe('bug reproduction suite (server)', () => {
       assert.equal(db.getDepGraphCache('deleted-project', null), null);
       db.close();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -593,7 +603,7 @@ describe('bug reproduction suite (server)', () => {
       assert.equal(matches.length, 1);
       assert.equal(matches[0].filePath, 'src/app.py');
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -636,7 +646,7 @@ describe('bug reproduction suite (server)', () => {
       assert.equal(layers[0].annotationCount, 1);
       db.close();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -697,7 +707,7 @@ setInterval(() => {}, 1000);
     } finally {
       if (prevBin === undefined) delete process.env.AGY_BIN;
       else process.env.AGY_BIN = prevBin;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -729,7 +739,7 @@ setInterval(() => {}, 1000);
       if (prevPyright === undefined) delete process.env.PYRIGHT_BIN;
       else process.env.PYRIGHT_BIN = prevPyright;
       lsp.closeAll();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -756,7 +766,7 @@ describe('workspace roots & project attachment directories', () => {
       );
       assert.equal(found[0].rootPath, path.resolve(repo1));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -799,7 +809,7 @@ describe('workspace roots & project attachment directories', () => {
       assert.equal(files[0].name, 'guide.md');
       db.close();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -836,7 +846,7 @@ describe('runtime descriptor, resource resolution & MCP discovery', () => {
       assert.equal(removeRuntimeDescriptorIfOwned(runtimeFile, process.pid), true);
       assert.equal(fs.existsSync(runtimeFile), false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -858,7 +868,7 @@ describe('runtime descriptor, resource resolution & MCP discovery', () => {
     } finally {
       if (prev === undefined) delete process.env.GLOSS_RESOURCE_DIR;
       else process.env.GLOSS_RESOURCE_DIR = prev;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -878,7 +888,7 @@ describe('runtime descriptor, resource resolution & MCP discovery', () => {
       const target = await discoverLiveMcpTarget(runtimeFile, 100);
       assert.equal(target, null);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -987,8 +997,9 @@ describe('multi-harness pluggable runner & DB persistence', () => {
   it('switches project harness cleanly, isolates sessions, and supports custom stdin plain-text CLI', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-harness-'));
     const prevCodex = process.env.CODEX_BIN;
+    let db: ReaderDatabase | null = null;
     try {
-      const db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
       const project = db.upsertProject(tmpDir, 'harness-proj');
 
       // Seed prior study context (from agy)
@@ -1068,12 +1079,11 @@ process.stdin.on('end', () => {
         () => {}
       ).done;
       assert.ok(customRes.fullText.startsWith('custom ok len='));
-
-      db.close();
     } finally {
+      db?.close();
       if (prevCodex === undefined) delete process.env.CODEX_BIN;
       else process.env.CODEX_BIN = prevCodex;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -1107,7 +1117,7 @@ process.stdin.on('end', () => {
       });
       assert.equal(resolved, path.join(winDir, 'fakecli.cmd'));
     } finally {
-      fs.rmSync(winDir, { recursive: true, force: true });
+      removeTempDir(winDir);
     }
   });
 });
