@@ -46,6 +46,7 @@ jobs:
             patchelf \
             libxdo-dev \
             libssl-dev \
+            xdg-utils \
             ripgrep
 
       - name: Install dependencies
@@ -63,6 +64,9 @@ jobs:
         run: npm run desktop:sidecar
 
       - name: Build Tauri bundles
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          NO_STRIP: true
         run: npm run tauri -- build --bundles ${{ matrix.bundles }}
 
       - name: Collect installers (Unix)
@@ -70,7 +74,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
-          find src-tauri/target/release/bundle -maxdepth 2 -type f \( -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -exec cp {} release-assets/ \;
+          find src-tauri/target/release/bundle -type f \( -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -exec cp {} release-assets/ \;
           ls -lh release-assets/
 
       - name: Collect installers (Windows)

@@ -7,12 +7,12 @@
 **通用只读源码伴读与架构可视化工作台**
 
 [![Release](https://img.shields.io/github/v/release/lazyalexander/ai-code-reader?display_name=tag&color=7aa2f7&style=flat-square)](https://github.com/lazyalexander/ai-code-reader/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20(aarch64)-182039?style=flat-square&logo=apple&logoColor=white)](https://github.com/lazyalexander/ai-code-reader/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-182039?style=flat-square)](#release-artifacts)
 [![Tauri](https://img.shields.io/badge/Tauri%20v2-Sidecar%20Bundled-73daca?style=flat-square)](src-tauri/tauri.conf.json)
 [![Stack](https://img.shields.io/badge/Monaco%20%C2%B7%20Shiki%20%C2%B7%20Pyright%20%C2%B7%20MCP-bb9af7?style=flat-square)](#)
 
 <p>
-  <a href="./README.zh-CN.md"><strong>中文</strong></a> &nbsp;|&nbsp; <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/tag/v0.1.0">下载安装包 DMG (v0.1.0)</a>
+  <a href="./README.zh-CN.md"><strong>中文</strong></a> &nbsp;|&nbsp; <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/latest">下载三端安装包 (v0.1.1)</a>
 </p>
 
 </div>
@@ -46,12 +46,14 @@
 
 ## 📦 发布产物与安装
 
-前往 [**Releases v0.1.0**](https://github.com/lazyalexander/ai-code-reader/releases/tag/v0.1.0) 下载最新桌面安装包：
+前往 [**Releases v0.1.1**](https://github.com/lazyalexander/ai-code-reader/releases/latest) 下载三端桌面安装包：
 
-| 产物文件 | 适用平台 | 说明 |
+| 平台 | 安装包格式 | 说明 |
 | :--- | :--- | :--- |
-| `Gloss_0.1.0_aarch64.dmg` | macOS Apple Silicon (M1–M4) | 内含 `Gloss.app`、独立打包的 `gloss-node` Sidecar 运行时与 MCP 桥接脚本，拖入 `Applications` 即可使用。 |
-| `SHA256SUMS.txt` | 校验文件 | 用于验证 `.dmg` 安装包完整性。 |
+| **macOS** (Apple Silicon) | `.dmg` | 内含 `Gloss.app`、独立 `gloss-node` Sidecar 运行时与 MCP 桥接脚本。 |
+| **Windows** (x64) | `.exe` (NSIS) / `.msi` | 独立安装包，内置 `gloss-node.exe` Sidecar（依赖系统 WebView2，Win 10/11 默认自带）。 |
+| **Linux** (x64) | `.AppImage` / `.deb` | 适用于 Ubuntu / Debian 及主流 Linux 桌面环境。 |
+| 校验文件 | `SHA256SUMS.txt` | 用于校验三端安装包的 SHA-256 完整性。 |
 
 > **macOS 首次打开提示说明**：当前版本暂未经过 Apple Developer 公证签名；若系统提示无法验证开发者或文件损坏，请在终端执行：
 >

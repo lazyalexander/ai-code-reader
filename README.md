@@ -7,12 +7,12 @@
 **Read-only AI Source Code Reader & Architecture Workbench**
 
 [![Release](https://img.shields.io/github/v/release/lazyalexander/ai-code-reader?display_name=tag&color=7aa2f7&style=flat-square)](https://github.com/lazyalexander/ai-code-reader/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20(aarch64)-182039?style=flat-square&logo=apple&logoColor=white)](https://github.com/lazyalexander/ai-code-reader/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-182039?style=flat-square)](#release-artifacts)
 [![Tauri](https://img.shields.io/badge/Tauri%20v2-Sidecar%20Bundled-73daca?style=flat-square)](src-tauri/tauri.conf.json)
 [![Stack](https://img.shields.io/badge/Monaco%20%C2%B7%20Shiki%20%C2%B7%20Pyright%20%C2%B7%20MCP-bb9af7?style=flat-square)](#)
 
 <p>
-  <a href="./README.zh-CN.md">中文</a> &nbsp;|&nbsp; <a href="./README.md"><strong>English</strong></a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/tag/v0.1.0">Download DMG (v0.1.0)</a>
+  <a href="./README.zh-CN.md">中文</a> &nbsp;|&nbsp; <a href="./README.md"><strong>English</strong></a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/latest">Download Installers (v0.1.1)</a>
 </p>
 
 </div>
@@ -46,12 +46,14 @@ Reading medium-to-large codebases often brings two frictions: **notes polluting 
 
 ## 📦 Release Artifacts
 
-Download the latest desktop build from [**Releases v0.1.0**](https://github.com/lazyalexander/ai-code-reader/releases/tag/v0.1.0):
+Download the desktop installers for macOS, Windows, and Linux from [**Releases v0.1.1**](https://github.com/lazyalexander/ai-code-reader/releases/latest):
 
-| Artifact | Platform | Description |
+| Platform | Artifact Format | Notes |
 | :--- | :--- | :--- |
-| `Gloss_0.1.0_aarch64.dmg` | macOS Apple Silicon (M1–M4) | Self-contained macOS installer bundling `Gloss.app`, standalone `gloss-node` sidecar, server bundle, and stdio MCP bridge. |
-| `SHA256SUMS.txt` | Checksums | SHA-256 checksums for verifying download integrity. |
+| **macOS** (Apple Silicon) | `.dmg` | Bundles `Gloss.app`, standalone `gloss-node` sidecar, server bundle, and stdio MCP bridge. |
+| **Windows** (x64) | `.exe` (NSIS) / `.msi` | Standalone installer bundling `gloss-node.exe` sidecar (requires WebView2, preinstalled on Windows 10/11). |
+| **Linux** (x64) | `.AppImage` / `.deb` | Self-contained bundle for Ubuntu / Debian & general Linux desktops. |
+| Checksums | `SHA256SUMS.txt` | SHA-256 checksums for verifying download integrity. |
 
 > **First Launch on macOS**: Because this build is not yet notarized with an Apple Developer ID, run the following command if Gatekeeper warns about an unidentified developer:
 >

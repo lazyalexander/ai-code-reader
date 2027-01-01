@@ -1,6 +1,6 @@
 [package]
 name = "ai-code-reader-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "AI Code Reader Desktop (Tauri v2)"
 authors = ["lazyalexander"]
 edition = "2021"
