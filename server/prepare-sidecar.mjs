@@ -97,18 +97,23 @@ try {
   if (target.isWindows) {
     const extractDir = path.join(tmpDir, 'unzipped');
     fs.mkdirSync(extractDir, { recursive: true });
-    const qArchive = archivePath.replace(/'/g, "''");
-    const qDest = extractDir.replace(/'/g, "''");
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Expand-Archive -LiteralPath '${qArchive}' -DestinationPath '${qDest}' -Force`,
-      ],
-      { stdio: 'inherit' }
-    );
+    try {
+      // Built-in Windows 10/11 bsdtar handles .zip directly without PowerShell Archive module bugs
+      execFileSync('tar', ['-xf', archivePath, '-C', extractDir], { stdio: 'inherit' });
+    } catch {
+      const qArchive = archivePath.replace(/'/g, "''");
+      const qDest = extractDir.replace(/'/g, "''");
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${qArchive}', '${qDest}')`,
+        ],
+        { stdio: 'inherit' }
+      );
+    }
     const extractedBin = path.join(extractDir, `node-${NODE_VERSION}-${target.nodePlatform}`, 'node.exe');
     if (!fs.existsSync(extractedBin)) {
       throw new Error(`Expected extracted binary missing: ${extractedBin}`);
