@@ -10,6 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-182039?style=flat-square)](#release-artifacts)
 [![Tauri](https://img.shields.io/badge/Tauri%20v2-Sidecar%20Bundled-73daca?style=flat-square)](src-tauri/tauri.conf.json)
 [![Stack](https://img.shields.io/badge/Monaco%20%C2%B7%20Shiki%20%C2%B7%20Pyright%20%C2%B7%20MCP-bb9af7?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
 
 <p>
   <a href="./README.zh-CN.md"><strong>中文</strong></a> &nbsp;|&nbsp; <a href="./README.md">English</a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/latest">下载三端安装包 (v0.1.1)</a>
@@ -25,7 +26,7 @@
 
 **Gloss** 将代码阅读重新设计为一个**绝对只读**的伴读工作台：
 - **零入侵目标仓库**：所有阅读路线、行内虚拟注释、划词问答与架构图表都存储在本地 SQLite（`~/.codereader/study.db`，WAL 模式）或可选隔离目录（`.codereader/`）中；
-- **开箱即用桌面端**：macOS `.dmg` 内嵌独立 Node Sidecar（`gloss-node`）与动态端口管理（`PORT=0`），无需手动配置运行环境即可双击启动。
+- **开箱即用桌面端**：**macOS / Windows / Linux** 桌面安装包均内置独立 Node Sidecar（`gloss-node` / `gloss-node.exe`）与动态端口管理（`PORT=0`），无需手动配置运行环境即可双击启动。
 
 ---
 
@@ -102,9 +103,9 @@ npm run dev
 
 ```bash
 npm run typecheck       # 前后端 TypeScript 检查
-npm test                # 服务端 (32) + 前端 (9) 单元测试
+npm test                # 服务端 (33) + 前端 (9) 单元测试
 npm run build           # 构建 server bundle 与 web 静态资源
-npm run desktop:build   # 准备 Sidecar 并打包 Gloss.app 与 .dmg
+npm run desktop:build   # 准备 Sidecar 并打包当前平台桌面安装包
 ```
 
 ---
@@ -133,7 +134,7 @@ ai-code-reader/
 │       ├── semanticTokens.ts    # 跨语言语义着色标记提取器
 │       ├── App.tsx              # 主工作台、通用启动器与多窗口路由协调
 │       └── components/          # CodeViewer / QaDrawer / CurriculumPanel / DiagramPanel / HarnessModal 等
-└── src-tauri/                   # Tauri v2 macOS 原生窗口、动态菜单栏与 Sidecar 守护进程
+└── src-tauri/                   # Tauri v2 跨平台原生窗口、菜单栏与 Sidecar 守护进程
 ```
 
 ---
@@ -143,3 +144,9 @@ ai-code-reader/
 - **只读源码访问**：服务端严格校验并限制文件读取路径，防止目录穿越与符号链接逃逸，绝不改写目标代码仓库。
 - **本地存储隔离**：默认仅在 `~/.codereader/` 保存学习记录与运行描述文件，所有绑定路径仅监听 `127.0.0.1` 回环地址。
 - **无头执行提示**：当用户在 UI 中主动触发 AI Harness（如 `agy` / `codex` / `claude`）自动调用只读工具链时，请在受信任的本地开发环境使用。
+
+---
+
+## 📄 开源协议
+
+[MIT](./LICENSE)

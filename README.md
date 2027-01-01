@@ -10,6 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-182039?style=flat-square)](#release-artifacts)
 [![Tauri](https://img.shields.io/badge/Tauri%20v2-Sidecar%20Bundled-73daca?style=flat-square)](src-tauri/tauri.conf.json)
 [![Stack](https://img.shields.io/badge/Monaco%20%C2%B7%20Shiki%20%C2%B7%20Pyright%20%C2%B7%20MCP-bb9af7?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
 
 <p>
   <a href="./README.zh-CN.md">中文</a> &nbsp;|&nbsp; <a href="./README.md"><strong>English</strong></a> &nbsp;·&nbsp; <a href="https://github.com/lazyalexander/ai-code-reader/releases/latest">Download Installers (v0.1.1)</a>
@@ -25,7 +26,7 @@ Reading medium-to-large codebases often brings two frictions: **notes polluting 
 
 **Gloss** turns any local repository or GitHub repo into a **strictly read-only** companion workbench:
 - **Zero Writes to Source**: Reading plans, virtual inline annotations, Q&A threads, and Mermaid diagrams live cleanly in local SQLite (`~/.codereader/study.db`, WAL mode) or optional isolated storage (`.codereader/`).
-- **Zero-Dependency Desktop App**: The macOS `.dmg` ships with a standalone bundled Node sidecar (`gloss-node`) and dynamic port allocation (`PORT=0`), launching cleanly with no manual runtime setup.
+- **Zero-Dependency Desktop App**: Desktop installers for **macOS, Windows, and Linux** ship with a standalone bundled Node sidecar (`gloss-node` / `gloss-node.exe`) and dynamic port allocation (`PORT=0`), launching cleanly with no manual runtime setup.
 
 ---
 
@@ -102,9 +103,9 @@ npm run dev
 
 ```bash
 npm run typecheck       # TypeScript check across server & web
-npm test                # Server (32) + Web (9) unit tests
+npm test                # Server (33) + Web (9) unit tests
 npm run build           # Build server bundle & web production assets
-npm run desktop:build   # Prepare sidecar and package Gloss.app + .dmg
+npm run desktop:build   # Prepare sidecar and package desktop installers
 ```
 
 ---
@@ -133,7 +134,7 @@ ai-code-reader/
 │       ├── semanticTokens.ts    # Cross-language semantic token extractor
 │       ├── App.tsx              # Main workbench, generic launcher & multi-window state
 │       └── components/          # CodeViewer / QaDrawer / CurriculumPanel / DiagramPanel / HarnessModal
-└── src-tauri/                   # Tauri v2 macOS windowing, dynamic menus & sidecar lifecycle
+└── src-tauri/                   # Tauri v2 cross-platform windowing, native menus & sidecar lifecycle
 ```
 
 ---
@@ -143,3 +144,9 @@ ai-code-reader/
 - **Strictly Read-Only Source Access**: File reads are confined inside the active repository root with symlink-escape validation; target repositories are never modified.
 - **Local-First Isolation**: Local study state stays under `~/.codereader/` and HTTP listeners bind exclusively to `127.0.0.1`.
 - **Headless Tool Execution**: When triggering headless AI Harnesses (`agy` / `codex` / `claude`) from the UI, run Gloss only in trusted local environments.
+
+---
+
+## 📄 License
+
+[MIT](./LICENSE)
