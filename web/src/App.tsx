@@ -46,6 +46,7 @@ import {
 import {
   buildWindowUrlSearch,
   filterEnabledOverlayAnnotations,
+  formatStreamStepStatus,
   isEditableTarget,
   loadWindowSessionState,
   parseWindowUrlSearch,
@@ -929,13 +930,7 @@ export function App() {
         (ev) => {
           if (planAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setPlanStatus(
-              tr(
-                localeRef.current,
-                `执行阶段：${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`,
-                `Stage: ${ev.stepType ?? 'tool'}${ev.state ? ` (${ev.state})` : ''}`
-              )
-            );
+            setPlanStatus(formatStreamStepStatus(ev, activeHarnessLabel, localeRef.current, 'plan'));
           } else if (ev.type === 'delta' && ev.text) {
             setPlanStreamText((prev) => prev + ev.text);
           } else if (ev.type === 'error' && ev.message) {
@@ -1060,13 +1055,7 @@ export function App() {
         (ev) => {
           if (askAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setStreamingStatus(
-              tr(
-                localeRef.current,
-                `${activeHarnessLabel} 正在执行：${ev.stepType ?? 'step'}`,
-                `${activeHarnessLabel} running: ${ev.stepType ?? 'step'}`
-              )
-            );
+            setStreamingStatus(formatStreamStepStatus(ev, activeHarnessLabel, localeRef.current, 'qa'));
           } else if (ev.type === 'delta' && ev.text) {
             setStreamingStatus(
               tr(
@@ -1290,19 +1279,7 @@ export function App() {
         (ev) => {
           if (topicAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setTopicGuideStatus(
-              ev.stepType === 'ast_scan'
-                ? tr(
-                    localeRef.current,
-                    '正在扫描 Python AST 依赖图...',
-                    'Scanning Python AST dependency graph...'
-                  )
-                : tr(
-                    localeRef.current,
-                    `${activeHarnessLabel} 调研中 (${ev.stepType ?? 'step'})...`,
-                    `${activeHarnessLabel} exploring (${ev.stepType ?? 'step'})...`
-                  )
-            );
+            setTopicGuideStatus(formatStreamStepStatus(ev, activeHarnessLabel, localeRef.current, 'topic'));
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
           }
@@ -1464,15 +1441,7 @@ export function App() {
         (ev) => {
           if (diagramAbortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setDiagramStatus(
-              ev.stepType === 'ast_scan'
-                ? tr(localeRef.current, '扫描 AST 依赖图...', 'Scanning AST dependency graph...')
-                : tr(
-                    localeRef.current,
-                    `${activeHarnessLabel} 绘制中 (${ev.stepType ?? 'step'})...`,
-                    `${activeHarnessLabel} drawing (${ev.stepType ?? 'step'})...`
-                  )
-            );
+            setDiagramStatus(formatStreamStepStatus(ev, activeHarnessLabel, localeRef.current, 'diagram'));
           } else if (ev.type === 'error' && ev.message) {
             setErrorBanner(ev.message);
           }

@@ -21,6 +21,55 @@ export interface AgyRunInput {
   rawPrompt?: string;
   /** Run in a throwaway conversation: never resume or overwrite the project's conversation session. */
   isolated?: boolean;
+  /** Backoff delays (ms) for pre-output transient network retries. Defaults to [1500, 3000]. */
+  retryDelaysMs?: number[];
+}
+
+export const DEFAULT_TRANSIENT_RETRY_DELAYS_MS = [1500, 3000];
+
+const NON_TRANSIENT_ERROR_PATTERNS = [
+  /\bineligible\b/i,
+  /\bunauthorized\b/i,
+  /\bunauthenticated\b/i,
+  /\bnot logged in(?:to)?\b/i,
+  /\bpermission denied\b/i,
+  /\binvalid_grant\b/i,
+  /\bHTTP\s+40[134]\b/i,
+  /\bunknown flag\b/i,
+  /\bENOENT\b/,
+];
+
+const TRANSIENT_NETWORK_ERROR_PATTERNS = [
+  /:\s*EOF\b/i,
+  /\bunexpected\s+EOF\b/i,
+  /Eligibility check failed:.*\bEOF\b/i,
+  /\bTLS handshake timeout\b/i,
+  /\bcontext deadline exceeded\b/i,
+  /\bi\/o timeout\b/i,
+  /\bECONNRESET\b/,
+  /\bETIMEDOUT\b/,
+  /\bESOCKETTIMEDOUT\b/,
+  /\bECONNREFUSED\b/,
+  /\bEPIPE\b/,
+  /\bEAI_AGAIN\b/,
+  /\bsocket hang up\b/i,
+  /\bconnection reset by peer\b/i,
+  /\bconnection refused\b/i,
+  /\bbroken pipe\b/i,
+  /\bfetch failed\b/i,
+  /\bnet\/http:\s*request canceled\b/i,
+  /\bnetwork(?:\s+connection)?\s+(?:error|lost|unreachable|timeout)\b/i,
+  /\b(?:HTTP\s+50[234]|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i,
+];
+
+/** Returns true when a failure message matches a transient network drop rather than auth, config, or user-facing errors. */
+export function isTransientNetworkError(message: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  if (NON_TRANSIENT_ERROR_PATTERNS.some((re) => re.test(trimmed))) {
+    return false;
+  }
+  return TRANSIENT_NETWORK_ERROR_PATTERNS.some((re) => re.test(trimmed));
 }
 
 export interface AgyStreamEvent {
@@ -665,6 +714,233 @@ export function buildPrompt(input: AgyRunInput, handoffSummary?: string | null):
   ].join('\n');
 }
 
+interface SingleAttemptParams {
+  harness: HarnessConfig;
+  spawnCmd: string;
+  spawnArgs: string[];
+  useShell: boolean;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  fullPrompt: string;
+  existingSession: string | null;
+  isolated: boolean;
+  isCancelled: () => boolean;
+  onEvent: (ev: AgyStreamEvent) => void;
+  persistSession: (sid: string) => void;
+}
+
+class HarnessAttemptError extends Error {
+  readonly retryable: boolean;
+  readonly emittedOutput: boolean;
+
+  constructor(message: string, retryable: boolean, emittedOutput: boolean) {
+    super(message);
+    this.retryable = retryable;
+    this.emittedOutput = emittedOutput;
+  }
+}
+
+function killHarnessChild(child: ReturnType<typeof spawn>): void {
+  if (child.killed) return;
+  if (process.platform === 'win32' && child.pid) {
+    // Kill the entire process tree (/T) so cmd.exe wrapper grandchildren also close stdout/stderr
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      child.kill();
+    }
+  } else {
+    child.kill('SIGTERM');
+  }
+}
+
+function runSingleHarnessAttempt(params: SingleAttemptParams): {
+  cancel: () => void;
+  done: Promise<{ conversationId: string | null; fullText: string }>;
+} {
+  const {
+    harness,
+    spawnCmd,
+    spawnArgs,
+    useShell,
+    cwd,
+    env,
+    fullPrompt,
+    existingSession,
+    isolated,
+    isCancelled,
+    onEvent,
+    persistSession,
+  } = params;
+
+  const child = spawn(spawnCmd, spawnArgs, {
+    cwd,
+    env,
+    shell: useShell,
+    windowsHide: true,
+    stdio: [harness.promptMode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+
+  if (harness.promptMode === 'stdin' && child.stdin) {
+    child.stdin.write(fullPrompt);
+    child.stdin.end();
+  }
+
+  let buffer = '';
+  const decoder = new StringDecoder('utf8');
+  let stderrBuf = '';
+  let emittedOutput = false;
+  let lastStructuredError: string | null = null;
+  let pendingSessionId: string | null = null;
+  let settled = false;
+
+  const state: StreamParseState = {
+    harnessId: harness.id,
+    fullText: '',
+    capturedSessionId: isolated ? null : existingSession,
+    codexItemText: new Map(),
+    sawResultEvent: false,
+  };
+
+  const forwardEvent = (ev: AgyStreamEvent) => {
+    if (ev.type === 'error') {
+      if (ev.message) lastStructuredError = ev.message;
+      // Hold error emission until we know whether this failure is retryable or final
+      return;
+    }
+    if (ev.type === 'delta' && ev.text) {
+      if (!emittedOutput && pendingSessionId) {
+        persistSession(pendingSessionId);
+        pendingSessionId = null;
+      }
+      emittedOutput = true;
+    } else if (ev.type === 'result' && ev.response) {
+      if (!emittedOutput && pendingSessionId) {
+        persistSession(pendingSessionId);
+        pendingSessionId = null;
+      }
+      emittedOutput = true;
+    }
+    onEvent(ev);
+  };
+
+  const recordAttemptSession = (sid: string) => {
+    if (isolated) return;
+    if (emittedOutput) {
+      persistSession(sid);
+    } else {
+      pendingSessionId = sid;
+    }
+  };
+
+  const processLine = (rawLine: string) => {
+    if (harness.outputMode === 'plain-text') {
+      if (rawLine.length > 0) {
+        const chunk = `${rawLine}\n`;
+        state.fullText += chunk;
+        forwardEvent({ type: 'delta', harnessId: harness.id, text: chunk });
+      }
+      return;
+    }
+
+    const handled = parseStructuredEventLine(rawLine, state, forwardEvent, recordAttemptSession);
+    if (!handled && harness.outputMode === 'auto') {
+      const trimmed = rawLine.trim();
+      if (trimmed) {
+        const chunk = `${rawLine}\n`;
+        state.fullText += chunk;
+        forwardEvent({ type: 'delta', harnessId: harness.id, text: chunk });
+      }
+    }
+  };
+
+  const done = new Promise<{ conversationId: string | null; fullText: string }>((resolve, reject) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
+      buffer += decoder.write(chunk);
+      let newlineIdx: number;
+      while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+        const rawLine = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        processLine(rawLine);
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      const retryable = !isCancelled() && !emittedOutput && !state.sawResultEvent && isTransientNetworkError(err.message);
+      reject(new HarnessAttemptError(err.message, retryable, emittedOutput));
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      buffer += decoder.end();
+      if (buffer.length > 0) {
+        for (const leftover of buffer.split('\n')) {
+          processLine(leftover);
+        }
+        buffer = '';
+      }
+
+      if (isCancelled() || signal !== null || code !== 0) {
+        const msg =
+          stderrBuf.trim() ||
+          lastStructuredError ||
+          (isCancelled()
+            ? `${harness.id} cancelled`
+            : signal
+            ? `${harness.id} terminated by signal ${signal}`
+            : `${harness.id} exited with code ${code}`);
+        const retryable =
+          !isCancelled() && !emittedOutput && !state.sawResultEvent && isTransientNetworkError(msg);
+        reject(new HarnessAttemptError(msg, retryable, emittedOutput));
+        return;
+      }
+
+      if (lastStructuredError && !emittedOutput && !state.sawResultEvent) {
+        const retryable = !isCancelled() && isTransientNetworkError(lastStructuredError);
+        reject(new HarnessAttemptError(lastStructuredError, retryable, false));
+        return;
+      }
+
+      if (!isolated && pendingSessionId) {
+        persistSession(pendingSessionId);
+        pendingSessionId = null;
+      }
+
+      if (!state.sawResultEvent) {
+        onEvent({
+          type: 'result',
+          harnessId: harness.id,
+          conversationId: state.capturedSessionId ?? undefined,
+          response: state.fullText,
+        });
+      }
+      resolve({ conversationId: state.capturedSessionId, fullText: state.fullText });
+    });
+  });
+
+  return {
+    cancel: () => killHarnessChild(child),
+    done,
+  };
+}
+
 export function runHarnessStream(
   db: ReaderDatabase,
   input: AgyRunInput,
@@ -711,133 +987,111 @@ export function runHarnessStream(
     ? args.map(escapeWindowsCmdArg)
     : args;
 
-  const child = spawn(spawnCmd, spawnArgs, {
-    cwd: input.project.rootPath,
-    env: harness.env ? { ...process.env, ...harness.env } : process.env,
-    shell: useShell,
-    windowsHide: true,
-    stdio: [harness.promptMode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-  });
-  let cancelled = false;
-
-  if (harness.promptMode === 'stdin' && child.stdin) {
-    child.stdin.write(fullPrompt);
-    child.stdin.end();
-  }
-
-  let buffer = '';
-  const decoder = new StringDecoder('utf8');
-  let stderrBuf = '';
-  const state: StreamParseState = {
-    harnessId: harness.id,
-    fullText: '',
-    capturedSessionId: input.isolated ? null : existingSession,
-    codexItemText: new Map(),
-    sawResultEvent: false,
-  };
-
+  const env = harness.env ? { ...process.env, ...harness.env } : process.env;
+  const retryDelays = input.retryDelaysMs ?? DEFAULT_TRANSIENT_RETRY_DELAYS_MS;
   const persistSession = (sid: string) => {
     if (!input.isolated) {
       db.setProjectHarnessSession(input.project.id, harness.id, sid);
     }
   };
 
-  const processLine = (rawLine: string) => {
-    if (harness.outputMode === 'plain-text') {
-      if (rawLine.length > 0) {
-        const chunk = `${rawLine}\n`;
-        state.fullText += chunk;
-        onEvent({ type: 'delta', harnessId: harness.id, text: chunk });
-      }
-      return;
-    }
+  let cancelled = false;
+  let activeAttemptCancel: (() => void) | null = null;
+  let backoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let backoffReject: ((err: Error) => void) | null = null;
 
-    const handled = parseStructuredEventLine(rawLine, state, onEvent, persistSession);
-    if (!handled && harness.outputMode === 'auto') {
-      const trimmed = rawLine.trim();
-      if (trimmed) {
-        const chunk = `${rawLine}\n`;
-        state.fullText += chunk;
-        onEvent({ type: 'delta', harnessId: harness.id, text: chunk });
-      }
-    }
-  };
-
-  const done = new Promise<{ conversationId: string | null; fullText: string }>((resolve, reject) => {
-    child.stdout?.on('data', (chunk: Buffer) => {
-      buffer += decoder.write(chunk);
-      let newlineIdx: number;
-      while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-        const rawLine = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
-        processLine(rawLine);
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
-    });
-
-    child.on('error', (err) => {
-      onEvent({ type: 'error', harnessId: harness.id, message: err.message });
-      reject(err);
-    });
-
-    child.on('close', (code, signal) => {
-      buffer += decoder.end();
-      if (buffer.length > 0) {
-        for (const leftover of buffer.split('\n')) {
-          processLine(leftover);
-        }
-        buffer = '';
-      }
-      if (cancelled || signal !== null || code !== 0) {
-        const msg =
-          stderrBuf.trim() ||
-          (cancelled
-            ? `${harness.id} cancelled`
-            : signal
-            ? `${harness.id} terminated by signal ${signal}`
-            : `${harness.id} exited with code ${code}`);
-        onEvent({ type: 'error', harnessId: harness.id, message: msg });
-        reject(new Error(msg));
+  const sleepBackoff = (ms: number): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (cancelled) {
+        reject(new Error(`${harness.id} cancelled`));
         return;
       }
-      if (!state.sawResultEvent) {
-        onEvent({
-          type: 'result',
-          harnessId: harness.id,
-          conversationId: state.capturedSessionId ?? undefined,
-          response: state.fullText,
-        });
-      }
-      resolve({ conversationId: state.capturedSessionId, fullText: state.fullText });
+      backoffReject = reject;
+      backoffTimer = setTimeout(() => {
+        backoffTimer = null;
+        backoffReject = null;
+        resolve();
+      }, ms);
     });
-  });
+
+  const done = (async (): Promise<{ conversationId: string | null; fullText: string }> => {
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (cancelled) {
+        const msg = `${harness.id} cancelled`;
+        onEvent({ type: 'error', harnessId: harness.id, message: msg });
+        throw new Error(msg);
+      }
+
+      const runner = runSingleHarnessAttempt({
+        harness,
+        spawnCmd,
+        spawnArgs,
+        useShell,
+        cwd: input.project.rootPath,
+        env,
+        fullPrompt,
+        existingSession,
+        isolated: Boolean(input.isolated),
+        isCancelled: () => cancelled,
+        onEvent,
+        persistSession,
+      });
+      activeAttemptCancel = runner.cancel;
+
+      try {
+        const result = await runner.done;
+        activeAttemptCancel = null;
+        return result;
+      } catch (err) {
+        activeAttemptCancel = null;
+        const attemptErr =
+          err instanceof HarnessAttemptError
+            ? err
+            : new HarnessAttemptError(
+                err instanceof Error ? err.message : String(err),
+                false,
+                false
+              );
+
+        const hasRetryLeft = !cancelled && attemptErr.retryable && attempt < retryDelays.length;
+        if (hasRetryLeft) {
+          onEvent({
+            type: 'step',
+            harnessId: harness.id,
+            stepType: 'network_retry',
+            state: `${attempt + 1}/${retryDelays.length}`,
+            text: attemptErr.message,
+          });
+          try {
+            await sleepBackoff(retryDelays[attempt]);
+            continue;
+          } catch (cancelErr) {
+            const msg = cancelErr instanceof Error ? cancelErr.message : `${harness.id} cancelled`;
+            onEvent({ type: 'error', harnessId: harness.id, message: msg });
+            throw cancelErr;
+          }
+        }
+
+        onEvent({ type: 'error', harnessId: harness.id, message: attemptErr.message });
+        throw attemptErr;
+      }
+    }
+
+    throw new Error(`${harness.id} exhausted retry attempts`);
+  })();
 
   return {
     cancel: () => {
       cancelled = true;
-      if (child.killed) return;
-      if (process.platform === 'win32' && child.pid) {
-        // Kill the entire process tree (/T) so cmd.exe wrapper grandchildren also close stdout/stderr
-        try {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            try {
-              child.kill();
-            } catch {
-              // ignore
-            }
-          });
-        } catch {
-          child.kill();
-        }
-      } else {
-        child.kill('SIGTERM');
+      activeAttemptCancel?.();
+      if (backoffTimer) {
+        clearTimeout(backoffTimer);
+        backoffTimer = null;
+      }
+      const rejectSleep = backoffReject;
+      backoffReject = null;
+      if (rejectSleep) {
+        rejectSleep(new Error(`${harness.id} cancelled`));
       }
     },
     done,

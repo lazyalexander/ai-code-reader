@@ -1,7 +1,8 @@
-import { BookmarkPlus, CheckCircle2, Cpu, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
+import { BookmarkPlus, CheckCircle2, ChevronDown, ChevronRight, Cpu, Download, GitCommitHorizontal, HelpCircle, Layers, Loader2, Pencil, Send, Square, Trash2, Upload } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { CommitBadge, isStale } from './CommitBadge';
 import Markdown from 'react-markdown';
+import { summarizeQaPreview, syncExpandedQaIds } from '../helpers';
 import {
   allowFileUrlTransform,
   extractFileAnchorsFromMd,
@@ -107,6 +108,9 @@ export function QaDrawer({
   const [question, setQuestion] = useState('');
   const [qaScope, setQaScope] = useState<'file' | 'all'>('all');
   const [pinnedQaId, setPinnedQaId] = useState<string | null>(null);
+  const [qaExpansion, setQaExpansion] = useState(() =>
+    syncExpandedQaIds(new Set(), new Set(), qaMessages)
+  );
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editBody, setEditBody] = useState('');
@@ -156,6 +160,21 @@ export function QaDrawer({
     },
     []
   );
+
+  useEffect(() => {
+    setQaExpansion((prev) => {
+      const next = syncExpandedQaIds(prev.expandedIds, prev.seenIds, qaMessages);
+      if (
+        next.expandedIds.size === prev.expandedIds.size &&
+        next.seenIds.size === prev.seenIds.size &&
+        [...next.expandedIds].every((id) => prev.expandedIds.has(id)) &&
+        [...next.seenIds].every((id) => prev.seenIds.has(id))
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [qaMessages]);
 
   useEffect(() => {
     if (draftPrompt && draftPrompt.seq > 0) {
@@ -223,6 +242,31 @@ export function QaDrawer({
     }
   };
 
+  const expandedVisibleCount = useMemo(
+    () => visibleQaMessages.filter((qa) => qaExpansion.expandedIds.has(qa.id)).length,
+    [visibleQaMessages, qaExpansion.expandedIds]
+  );
+
+  const toggleQaCard = (id: string) => {
+    setQaExpansion((prev) => {
+      const nextExpanded = new Set(prev.expandedIds);
+      if (nextExpanded.has(id)) nextExpanded.delete(id);
+      else nextExpanded.add(id);
+      return { ...prev, expandedIds: nextExpanded };
+    });
+  };
+
+  const setVisibleQaExpanded = (expand: boolean) => {
+    setQaExpansion((prev) => {
+      const nextExpanded = new Set(prev.expandedIds);
+      for (const qa of visibleQaMessages) {
+        if (expand) nextExpanded.add(qa.id);
+        else nextExpanded.delete(qa.id);
+      }
+      return { ...prev, expandedIds: nextExpanded };
+    });
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const q = question.trim();
@@ -284,6 +328,28 @@ export function QaDrawer({
               >
                 {tx(`当前文件 (${activeFile ? fileQaMessages.length : 0})`, `This file (${activeFile ? fileQaMessages.length : 0})`)}
               </button>
+              {visibleQaMessages.length > 1 && (
+                <div className="qa-bulk-actions">
+                  {expandedVisibleCount < visibleQaMessages.length && (
+                    <button
+                      type="button"
+                      className="qa-bulk-btn"
+                      onClick={() => setVisibleQaExpanded(true)}
+                    >
+                      {tx('全部展开', 'Expand all')}
+                    </button>
+                  )}
+                  {expandedVisibleCount > 0 && (
+                    <button
+                      type="button"
+                      className="qa-bulk-btn"
+                      onClick={() => setVisibleQaExpanded(false)}
+                    >
+                      {tx('全部收起', 'Collapse all')}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -366,75 +432,103 @@ export function QaDrawer({
               </div>
             )}
 
-            {visibleQaMessages.map((qa) => (
-              <div key={qa.id} className="qa-card">
+            {visibleQaMessages.map((qa) => {
+              const isExpanded = qaExpansion.expandedIds.has(qa.id);
+              const isPinned = pinnedQaId === qa.id;
+              const previewText = !isExpanded ? summarizeQaPreview(qa.answerMd) : '';
+              const shortFile = qa.filePath
+                ? `${qa.filePath.split('/').pop() ?? qa.filePath}${qa.startLine ? `:${qa.startLine}` : ''}`
+                : null;
+              return (
                 <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                    marginBottom: 6,
-                  }}
+                  key={qa.id}
+                  className={`qa-card${isExpanded ? '' : ' qa-card-collapsed'}${isPinned ? ' qa-card-pinned' : ''}`}
                 >
-                  <span style={{ fontWeight: 600, fontSize: 12.5 }}>{qa.question}</span>
-                  <CommitBadge item={qa} />
-                </div>
-                {isStale(qa) && qa.baseCommit && (
-                  <div className="qa-stale-note">
-                    {tx(
-                      `当前版本相关代码已改动，点击文件链接将打开 @${qa.baseCommit.slice(0, 7)} 时的代码`,
-                      `Related code changed; file links will open snapshot @${qa.baseCommit.slice(0, 7)}`
-                    )}
-                  </div>
-                )}
-                {qa.filePath && (
                   <button
                     type="button"
-                    className="md-file-link"
-                    style={{ marginBottom: 6, display: 'inline-block' }}
-                    title={tx('点击跳转到该代码位置', 'Jump to this code location')}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => triggerFileJump(qa.filePath!, qa.startLine ?? 1, qa.id)}
+                    className="qa-card-toggle"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleQaCard(qa.id)}
                   >
-                    {tx('上下文：', 'Context: ')}
-                    {qa.filePath}
-                    {qa.startLine ? `:${qa.startLine}-${qa.endLine ?? qa.startLine}` : ''}
+                    <div className="qa-card-header-row">
+                      {isExpanded ? (
+                        <ChevronDown size={13} className="qa-card-chevron" />
+                      ) : (
+                        <ChevronRight size={13} className="qa-card-chevron" />
+                      )}
+                      <span className={`qa-card-title${isExpanded ? '' : ' qa-card-title-clamped'}`}>
+                        {qa.question}
+                      </span>
+                      <CommitBadge item={qa} />
+                    </div>
+                    {!isExpanded && (shortFile || previewText) && (
+                      <div className="qa-card-summary-row">
+                        {shortFile && <span className="qa-card-loc">{shortFile}</span>}
+                        {previewText && <span className="qa-card-preview">{previewText}</span>}
+                      </div>
+                    )}
                   </button>
-                )}
-                <div className="markdown-body" style={{ color: 'var(--text-secondary)' }}>
-                  <MarkdownJumpContext.Provider
-                    value={{
-                      qaId: qa.id,
-                      rootPath: projectRootPath ?? undefined,
-                      anchors: extractFileAnchorsFromMd(qa.answerMd, projectRootPath ?? undefined, [
-                        ...(qa.filePath ? [{ filePath: qa.filePath, line: qa.startLine ?? undefined }] : []),
-                        ...(activeFile ? [{ filePath: activeFile }] : []),
-                      ]),
-                      onJumpFile: triggerFileJump,
-                      onJumpSymbol: onJumpToSymbol ? triggerSymbolJump : undefined,
-                    }}
-                  >
-                    <Markdown urlTransform={allowFileUrlTransform} components={STABLE_MD_COMPONENTS}>
-                      {qa.answerMd}
-                    </Markdown>
-                  </MarkdownJumpContext.Provider>
+
+                  {isExpanded && (
+                    <div className="qa-card-body">
+                      {isStale(qa) && qa.baseCommit && (
+                        <div className="qa-stale-note">
+                          {tx(
+                            `当前版本相关代码已改动，点击文件链接将打开 @${qa.baseCommit.slice(0, 7)} 时的代码`,
+                            `Related code changed; file links will open snapshot @${qa.baseCommit.slice(0, 7)}`
+                          )}
+                        </div>
+                      )}
+                      {qa.filePath && (
+                        <button
+                          type="button"
+                          className="md-file-link"
+                          style={{ marginBottom: 6, display: 'inline-block' }}
+                          title={tx('点击跳转到该代码位置', 'Jump to this code location')}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => triggerFileJump(qa.filePath!, qa.startLine ?? 1, qa.id)}
+                        >
+                          {tx('上下文：', 'Context: ')}
+                          {qa.filePath}
+                          {qa.startLine ? `:${qa.startLine}-${qa.endLine ?? qa.startLine}` : ''}
+                        </button>
+                      )}
+                      <div className="markdown-body" style={{ color: 'var(--text-secondary)' }}>
+                        <MarkdownJumpContext.Provider
+                          value={{
+                            qaId: qa.id,
+                            rootPath: projectRootPath ?? undefined,
+                            anchors: extractFileAnchorsFromMd(qa.answerMd, projectRootPath ?? undefined, [
+                              ...(qa.filePath ? [{ filePath: qa.filePath, line: qa.startLine ?? undefined }] : []),
+                              ...(activeFile ? [{ filePath: activeFile }] : []),
+                            ]),
+                            onJumpFile: triggerFileJump,
+                            onJumpSymbol: onJumpToSymbol ? triggerSymbolJump : undefined,
+                          }}
+                        >
+                          <Markdown urlTransform={allowFileUrlTransform} components={STABLE_MD_COMPONENTS}>
+                            {qa.answerMd}
+                          </Markdown>
+                        </MarkdownJumpContext.Provider>
+                      </div>
+                      {qa.filePath && qa.startLine && (
+                        <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 11, padding: '3px 8px' }}
+                            onClick={() => onPromoteQaToAnnotation(qa)}
+                          >
+                            <BookmarkPlus size={12} />
+                            {tx('转为行内注释', 'Pin as Annotation')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {qa.filePath && qa.startLine && (
-                  <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ fontSize: 11, padding: '3px 8px' }}
-                      onClick={() => onPromoteQaToAnnotation(qa)}
-                    >
-                      <BookmarkPlus size={12} />
-                      {tx('转为行内注释', 'Pin as Annotation')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <form className="qa-composer" onSubmit={handleSubmit}>

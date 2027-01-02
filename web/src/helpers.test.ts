@@ -5,6 +5,7 @@ import {
   computeNextPinchZoom,
   consumeSseReadable,
   filterEnabledOverlayAnnotations,
+  formatStreamStepStatus,
   isEditableTarget,
   isMarkdownBlockCode,
   loadWindowSessionState,
@@ -12,6 +13,8 @@ import {
   parseWindowUrlSearch,
   resolveInitialProjectId,
   saveWindowSessionState,
+  summarizeQaPreview,
+  syncExpandedQaIds,
 } from './helpers';
 import type { Annotation, DiagramNodeLink, LspSymbolNode, OverlayLayer } from './types';
 import { loadSavedLocale, saveLocale, tr } from './i18n';
@@ -263,5 +266,54 @@ describe('web pure helpers', () => {
     const enModels = mergeModelOptions(['custom-llm'], 'en');
     assert.ok(enModels.some((m) => m.label.includes('Fast')));
     assert.ok(enModels.some((m) => m.label === 'custom-llm (custom)'));
+
+    assert.equal(
+      formatStreamStepStatus({ stepType: 'network_retry', state: '1/2' }, 'agy', 'zh', 'qa'),
+      '网络波动，正在自动重试 (1/2)...'
+    );
+    assert.equal(
+      formatStreamStepStatus({ stepType: 'network_retry', state: '2/2' }, 'agy', 'en', 'explain'),
+      'Network hiccup, retrying (2/2)...'
+    );
+    assert.equal(
+      formatStreamStepStatus({ stepType: 'ast_scan' }, 'agy', 'en', 'diagram'),
+      'Scanning AST dependency graph...'
+    );
+  });
+
+  it('manages collapsible Q&A card state (newest expanded on load, multi-open preserved on new message, preview summary)', () => {
+    const initial = syncExpandedQaIds(new Set(), new Set(), [
+      { id: 'q-new' },
+      { id: 'q-old-1' },
+      { id: 'q-old-2' },
+    ]);
+    assert.deepEqual([...initial.expandedIds], ['q-new']);
+    assert.equal(initial.seenIds.size, 3);
+
+    // User manually opens an older card alongside newest for side-by-side comparison
+    const userOpened = new Set(initial.expandedIds);
+    userOpened.add('q-old-2');
+
+    // A fresh Q&A arrives at the top -> opens automatically without collapsing user-opened cards
+    const afterAsk = syncExpandedQaIds(userOpened, initial.seenIds, [
+      { id: 'q-brand-new' },
+      { id: 'q-new' },
+      { id: 'q-old-1' },
+      { id: 'q-old-2' },
+    ]);
+    assert.deepEqual([...afterAsk.expandedIds].sort(), ['q-brand-new', 'q-new', 'q-old-2'].sort());
+
+    // Filtering/re-passing the same messages preserves manual collapse-all state
+    const afterCollapse = syncExpandedQaIds(new Set(), afterAsk.seenIds, [
+      { id: 'q-brand-new' },
+      { id: 'q-new' },
+      { id: 'q-old-1' },
+      { id: 'q-old-2' },
+    ]);
+    assert.equal(afterCollapse.expandedIds.size, 0);
+
+    // Strips markdown links/formatting into a clean single-line summary
+    const md = '### Entry\nLook at [Engine](file:///repo/engine.py#L10) and `add_request()`\n```py\nx = 1\n```';
+    assert.equal(summarizeQaPreview(md), 'Entry Look at Engine and add_request() [code]');
   });
 });

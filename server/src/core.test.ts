@@ -32,6 +32,7 @@ import {
 import { discoverLiveMcpTarget } from './mcpBridge.js';
 import {
   expandArgsTemplate,
+  isTransientNetworkError,
   listAllHarnesses,
   parseCmdShimScript,
   parseStructuredEventLine,
@@ -1129,6 +1130,149 @@ process.stdin.on('end', () => {
       );
     } finally {
       removeTempDir(winDir);
+    }
+  });
+
+  it('retries pre-output transient network failures with backoff without leaking failed sessions or retrying post-output', async () => {
+    assert.equal(
+      isTransientNetworkError(
+        'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+      ),
+      true
+    );
+    assert.equal(
+      isTransientNetworkError('Post "https://example.com": net/http: TLS handshake timeout'),
+      true
+    );
+    assert.equal(
+      isTransientNetworkError('Get "https://aicode.googleapis.com": context deadline exceeded'),
+      true
+    );
+    assert.equal(isTransientNetworkError('read ECONNRESET'), true);
+    assert.equal(isTransientNetworkError('Eligibility check failed: failure_kind=ineligible'), false);
+    assert.equal(isTransientNetworkError('You are not logged into Antigravity'), false);
+    assert.equal(isTransientNetworkError('HTTP 401 unauthorized'), false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gloss-retry-'));
+    const prevBin = process.env.AGY_BIN;
+    let db: ReaderDatabase | null = null;
+    try {
+      db = new ReaderDatabase(path.join(tmpDir, 'study.db'));
+      const project = db.upsertProject(tmpDir, 'retry-proj');
+      const countFile = path.join(tmpDir, 'attempts.txt');
+
+      // 1) Fails twice before any text delta with EOF, then succeeds on 3rd attempt
+      const flakyJs = path.join(tmpDir, 'flaky-agy.mjs');
+      fs.writeFileSync(
+        flakyJs,
+        `import fs from 'node:fs';
+const countFile = ${JSON.stringify(countFile)};
+const n = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) + 1 : 1;
+fs.writeFileSync(countFile, String(n), 'utf8');
+if (n <= 2) {
+  // Emit a failed-attempt init session that must NOT overwrite saved session state
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'dead-attempt-' + n }));
+  console.error('error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF');
+  process.exit(1);
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'good-conv-3' }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { text_delta: 'Recovered OK' } }));
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'good-conv-3', response: 'Recovered OK' } }));
+`,
+        'utf8'
+      );
+      process.env.AGY_BIN = writeNodeMockBinary(tmpDir, 'flaky-agy', flakyJs);
+
+      const events1: Array<{ type: string; stepType?: string; state?: string }> = [];
+      const res1 = await runHarnessStream(
+        db,
+        {
+          project,
+          context: null,
+          action: 'qa',
+          prompt: 'hello',
+          retryDelaysMs: [10, 15],
+        },
+        (ev) => events1.push({ type: ev.type, stepType: ev.stepType, state: ev.state })
+      ).done;
+
+      assert.equal(res1.fullText, 'Recovered OK');
+      assert.equal(res1.conversationId, 'good-conv-3');
+      assert.equal(db.getProjectHarnessSession(project.id, 'agy'), 'good-conv-3');
+      assert.equal(fs.readFileSync(countFile, 'utf8'), '3');
+      assert.equal(
+        events1.some((e) => e.type === 'error'),
+        false,
+        'Suppressed transient error events must not reach UI before final outcome'
+      );
+      const retrySteps = events1.filter((e) => e.type === 'step' && e.stepType === 'network_retry');
+      assert.deepEqual(
+        retrySteps.map((s) => s.state),
+        ['1/2', '2/2']
+      );
+
+      // 2) Fails AFTER streaming partial output -> must NOT retry
+      const postOutputCount = path.join(tmpDir, 'post-attempts.txt');
+      const partialFailJs = path.join(tmpDir, 'partial-fail.mjs');
+      fs.writeFileSync(
+        partialFailJs,
+        `import fs from 'node:fs';
+const f = ${JSON.stringify(postOutputCount)};
+const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) + 1 : 1;
+fs.writeFileSync(f, String(n), 'utf8');
+console.log(JSON.stringify({ event: 'step_update', step_update: { text_delta: 'partial...' } }));
+console.error('Post "https://daily-cloudcode-pa.googleapis.com": EOF');
+process.exit(1);
+`,
+        'utf8'
+      );
+      process.env.AGY_BIN = writeNodeMockBinary(tmpDir, 'partial-fail', partialFailJs);
+      const events2: string[] = [];
+      await assert.rejects(
+        runHarnessStream(
+          db,
+          { project, context: null, action: 'qa', prompt: 'hi', isolated: true, retryDelaysMs: [10, 15] },
+          (ev) => events2.push(ev.type)
+        ).done,
+        /EOF/
+      );
+      assert.equal(fs.readFileSync(postOutputCount, 'utf8'), '1');
+      assert.ok(events2.includes('delta'));
+      assert.ok(events2.includes('error'));
+
+      // 3) Cancel while sleeping in backoff aborts immediately without running attempt 2
+      const cancelCount = path.join(tmpDir, 'cancel-attempts.txt');
+      const failOnceJs = path.join(tmpDir, 'fail-cancel.mjs');
+      fs.writeFileSync(
+        failOnceJs,
+        `import fs from 'node:fs';
+const f = ${JSON.stringify(cancelCount)};
+const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) + 1 : 1;
+fs.writeFileSync(f, String(n), 'utf8');
+console.error('read ECONNRESET');
+process.exit(1);
+`,
+        'utf8'
+      );
+      process.env.AGY_BIN = writeNodeMockBinary(tmpDir, 'fail-cancel', failOnceJs);
+      const runner3 = runHarnessStream(
+        db,
+        { project, context: null, action: 'qa', prompt: 'hi', isolated: true, retryDelaysMs: [5000] },
+        (ev) => {
+          if (ev.type === 'step' && ev.stepType === 'network_retry') {
+            setTimeout(() => runner3.cancel(), 5);
+          }
+        }
+      );
+      const started = Date.now();
+      await assert.rejects(runner3.done, /cancelled/i);
+      assert.ok(Date.now() - started < 1500, 'Cancel should abort backoff sleep immediately');
+      assert.equal(fs.readFileSync(cancelCount, 'utf8'), '1');
+    } finally {
+      db?.close();
+      if (prevBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevBin;
+      removeTempDir(tmpDir);
     }
   });
 });

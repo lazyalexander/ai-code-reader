@@ -2,6 +2,7 @@ import { BookmarkPlus, Loader2, PencilLine, Send, Sparkles, Square, X } from 'lu
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { api, type ExplainPreset } from '../api';
+import { formatStreamStepStatus } from '../helpers';
 import { useI18n } from '../i18n';
 import type { CodeSelection } from './CodeViewer';
 import { ModelSelect } from './ModelSelect';
@@ -190,7 +191,7 @@ export function ExplainPopover({
         (ev) => {
           if (abortRef.current !== ac) return;
           if (ev.type === 'step') {
-            setStatus(tx(`${harnessName} 核实仓库中：${ev.stepType ?? 'step'}`, `${harnessName} inspecting: ${ev.stepType ?? 'step'}`));
+            setStatus(formatStreamStepStatus(ev, harnessName, locale, 'explain'));
           } else if (ev.type === 'delta' && ev.text) {
             setStatus(tx('正在生成解释...', 'Generating explanation...'));
             finalAnswer += ev.text;

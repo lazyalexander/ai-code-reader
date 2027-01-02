@@ -218,3 +218,100 @@ export function resolveInitialProjectId(
   return undefined;
 }
 
+/** Formats streaming `step` SSE status events uniformly, including pre-output network retry notices. */
+export function formatStreamStepStatus(
+  ev: { stepType?: string; state?: string },
+  harnessLabel: string,
+  locale: 'zh' | 'en',
+  mode: 'plan' | 'qa' | 'topic' | 'diagram' | 'explain' = 'qa'
+): string {
+  if (ev.stepType === 'network_retry') {
+    const attemptTag = ev.state ? ` (${ev.state})` : '';
+    return locale === 'zh'
+      ? `网络波动，正在自动重试${attemptTag}...`
+      : `Network hiccup, retrying${attemptTag}...`;
+  }
+  if (ev.stepType === 'ast_scan') {
+    if (mode === 'diagram') {
+      return locale === 'zh' ? '扫描 AST 依赖图...' : 'Scanning AST dependency graph...';
+    }
+    if (mode === 'topic') {
+      return locale === 'zh'
+        ? '正在扫描 Python AST 依赖图...'
+        : 'Scanning Python AST dependency graph...';
+    }
+  }
+  const step = ev.stepType ?? (mode === 'plan' ? 'tool' : 'step');
+  if (mode === 'plan') {
+    const stateSuffix = ev.state ? ` (${ev.state})` : '';
+    return locale === 'zh' ? `执行阶段：${step}${stateSuffix}` : `Stage: ${step}${stateSuffix}`;
+  }
+  if (mode === 'topic') {
+    return locale === 'zh'
+      ? `${harnessLabel} 调研中 (${step})...`
+      : `${harnessLabel} exploring (${step})...`;
+  }
+  if (mode === 'diagram') {
+    return locale === 'zh'
+      ? `${harnessLabel} 绘制中 (${step})...`
+      : `${harnessLabel} drawing (${step})...`;
+  }
+  if (mode === 'explain') {
+    return locale === 'zh'
+      ? `${harnessLabel} 核实仓库中：${step}`
+      : `${harnessLabel} inspecting: ${step}`;
+  }
+  return locale === 'zh'
+    ? `${harnessLabel} 正在执行：${step}`
+    : `${harnessLabel} running: ${step}`;
+}
+
+/**
+ * Reconciles expanded Q&A card IDs when `qaMessages` loads or receives new entries:
+ * - On initial load (`prevSeenIds.size === 0`), expands only the newest card (index 0).
+ * - On subsequent additions, auto-expands newly added cards while keeping user-opened cards intact.
+ */
+export function syncExpandedQaIds(
+  prevExpandedIds: ReadonlySet<string>,
+  prevSeenIds: ReadonlySet<string>,
+  messages: ReadonlyArray<{ id: string }>
+): { expandedIds: Set<string>; seenIds: Set<string> } {
+  const currentIds = new Set(messages.map((m) => m.id));
+  if (messages.length === 0) {
+    return { expandedIds: new Set(), seenIds: new Set() };
+  }
+  if (prevSeenIds.size === 0) {
+    return {
+      expandedIds: new Set([messages[0].id]),
+      seenIds: currentIds,
+    };
+  }
+  const nextExpanded = new Set<string>();
+  for (const id of prevExpandedIds) {
+    if (currentIds.has(id)) nextExpanded.add(id);
+  }
+  for (const m of messages) {
+    if (!prevSeenIds.has(m.id)) {
+      nextExpanded.add(m.id);
+    }
+  }
+  return { expandedIds: nextExpanded, seenIds: currentIds };
+}
+
+/** Extracts a concise single-line plain-text preview from a Markdown Q&A answer for collapsed card headers. */
+export function summarizeQaPreview(answerMd: string, maxLen = 110): string {
+  const stripped = answerMd
+    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s*/gm, '')
+    .replace(/(\*\*|__|~~)(.*?)\1/g, '$2')
+    .replace(/(^|\s)[*_]([^*_]+)[*_](?=\s|$|[.,!?;:])/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return '';
+  if (stripped.length <= maxLen) return stripped;
+  return `${stripped.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
